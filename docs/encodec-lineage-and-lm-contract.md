@@ -66,6 +66,7 @@ The Python and Rust `acv` values use separate namespaces. Their numbers do not d
 | Wavey Python | `acv=3` | Uses deterministic entropy rules without independent CRC chunks. |
 | Wavey Python | `acv=4` | Adds a length and CRC to each independent segment. |
 | `encodec-rs` | `acv=2` | Uses the Wavey q8 LM and CRC-wrapped chunks. |
+| `encodec-rs` | `acv=5` | Uses the `acv=2` chunks and codes with a finer probability grid and the q8 LM refined by an extension file. |
 | Profile 1 | New profile root | Replaces all unpublished Wavey byte formats. |
 
 Profile 1 decoders MUST reject these earlier Wavey payloads. Production decoders MUST not guess an earlier entropy profile.
@@ -220,7 +221,61 @@ It then uses largest-remainder allocation with a minimum range of `2`.
 
 The final CDF value is exactly `2^24`.
 
-The current rules are in [`metadata.rs`](../src/metadata.rs), [`ecdc.rs`](../src/ecdc.rs), and [`arithmetic.rs`](../src/arithmetic.rs).
+These are the `acv=2` rules.
+
+The `acv=5` rules change two constants and refine the LM. They change nothing else.
+
+`acv=5` rounds logits to a `1/64` grid, whatever step the bundle declares.
+
+`acv=5` multiplies probabilities by `65536` before flooring.
+
+`acv=5` keeps the summation order, perturbation, largest-remainder allocation, minimum range of `2`, and `2^24` total.
+
+`acv=5` runs the q8 weights with the bundle's extension file applied. The bundle names the file in `lm_extension_weight_model`.
+
+The extension file has magic `ELMX0001`. It records the CRC-32 and SHA-256 of the q8 file it was built for. A decoder rejects it for any other q8 file.
+
+The extension carries one `i8` residual plane for each attention matrix (`in_proj` and `out_proj` of every layer).
+
+The refined integer weight is `16 * q8 + residual`. The row scale is the q8 row scale divided by `16`.
+
+Both integer dot products are exact. The decoder adds them as integers before the single conversion to binary32.
+
+The feed-forward matrices, output heads, embeddings, biases, and normalization weights are the q8 values, unchanged.
+
+The extension also carries a same-frame term for every codebook `k >= 1`.
+
+The term for codebook `k` depends only on the symbols of codebooks `0..k-1` in the same frame. It does not depend on LM state.
+
+The decoder sums one `i16` table row per lower codebook, quantizes the sum to `i16` as an LM layer input, and multiplies it by an `i8` matrix with integer accumulation.
+
+The decoder adds the term to the LM logits of codebook `k` before the `1/64` rounding.
+
+The tables come from the codec's own RVQ vectors, projected onto 64 principal directions, with one fitted strength per codebook.
+
+The term for codebook `k` is the same in every profile that has codebook `k`. A lower profile's extended LM is an exact prefix of a higher profile's.
+
+A frame is therefore coded one codebook at a time, in codebook order. The traversal order of symbols in the payload does not change.
+
+The LM transformer still runs once per frame and predicts all codebooks in parallel. Only the correction is sequential within a frame.
+
+The header's `lmh` is the SHA-256 of the extension file for `acv=5`, and of the q8 file for `acv=2`.
+
+`acv=5` payloads carry the same codes as `acv=2` payloads and are 5.6% to 6.6% smaller on the measured music tracks.
+
+The header fields `acv` and `fp` must agree. A decoder rejects any other pairing.
+
+Encoders write `acv=2` by default. A decoder built before `acv=5` rejects `acv=5` payloads. A bundle without an extension file reads and writes `acv=2` only.
+
+`acv=5` has exact round-trip evidence on Apple silicon and in a WebAssembly build, scalar and SIMD, of the entropy decoder run under Node. It has no x86-64 or in-browser evidence yet. It needs the cross-platform qualification that `acv=2` received.
+
+The same-frame term departs from the Profile 1 LM contract below, which has the LM predict all codebooks of one time in parallel with no dependence inside a frame. Profile 1 would have to adopt the term explicitly to use it.
+
+`acv=5` measures what a Profile 1 entropy profile can gain without retraining. It does not change the Profile 1 requirements below.
+
+The current rules are in [`format.rs`](../src/format.rs), [`metadata.rs`](../src/metadata.rs), [`entropy.rs`](../src/entropy.rs), [`ecdc.rs`](../src/ecdc.rs), [`frame_coding.rs`](../src/frame_coding.rs), and [`arithmetic.rs`](../src/arithmetic.rs).
+
+The extension format is read in [`quantized_lm.rs`](../src/quantized_lm.rs) and written by [`lm_extension.rs`](../src/lm_extension.rs).
 
 The fixed-bundle exporter is [`export_encodec_fixed_chunk_bundles.sh`](../scripts/export_encodec_fixed_chunk_bundles.sh).
 

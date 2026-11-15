@@ -13,6 +13,10 @@ pub mod entropy;
 #[cfg(feature = "ecdc")]
 pub mod format;
 #[cfg(feature = "ecdc")]
+mod frame_coding;
+#[cfg(feature = "ecdc")]
+pub mod lm_extension;
+#[cfg(feature = "ecdc")]
 pub mod metadata;
 #[cfg(all(feature = "ecdc", not(target_arch = "wasm32")))]
 pub mod mlx_bridge;

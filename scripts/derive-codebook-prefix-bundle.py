@@ -127,6 +127,9 @@ def main() -> None:
     # The exact 48 kHz model rate is 150 latent frames per second.
     raw_kbps = args.codebooks * 1.5
     bundle["num_codebooks"] = args.codebooks
+    # An LM extension belongs to one q8 file. The derived bundle needs its own,
+    # built by scripts/build-lm-extensions.mjs; until then it is acv=2 only.
+    bundle.pop("lm_extension_weight_model", None)
     bundle["codebook_prefix_source"] = source.name
     bundle["nominal_codebook_kbps"] = raw_kbps
     if args.profile_bandwidth_kbps is not None:

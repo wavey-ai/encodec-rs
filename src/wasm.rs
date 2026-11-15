@@ -10,13 +10,15 @@ use crate::entropy::{
     probability_columns_from_flat_logits, ProbabilityParameters, ProbabilityScratch,
 };
 use crate::format::{
-    ecdc_chunk_layout_from_metadata,
-    segment_frame_length, segment_starts, EcdcChunkLayout, EcdcMetadata,
-    ARITHMETIC_TOTAL_RANGE_BITS, DEFAULT_FP_SCALE, DEFAULT_MIN_RANGE,
-    QUANTIZED_LM_BITSTREAM_VERSION,
+    ecdc_chunk_layout_from_metadata, entropy_parameters, segment_frame_length, segment_starts,
+    EcdcChunkLayout, EcdcMetadata, EntropyParameters, ARITHMETIC_TOTAL_RANGE_BITS,
+    FINE_GRID_LM_BITSTREAM_VERSION, QUANTIZED_LM_BITSTREAM_VERSION,
+};
+use crate::frame_coding::{
+    encode_frame_step, load_lm_weights, push_conditioned_frame, FrameCodingScratch,
 };
 use crate::metadata::FrameBundleMetadata;
-use crate::quantized_lm::{QuantizedLm, QuantizedLmState, QuantizedLmWeights};
+use crate::quantized_lm::{QuantizedLm, QuantizedLmState, EXTENSION_MAGIC};
 use crate::seam::{triangle_overlap_add_planar_frames, SeamCursor, SeamSegment};
 use crate::stable_hash::stable_hash_hex;
 use serde::Serialize;
@@ -457,15 +459,29 @@ fn lm_ecdc_header_for_weights_impl(
     weights: &[u8],
     fixed_frame_length: bool,
 ) -> Result<Vec<u8>, JsValue> {
-    if bitstream_version != QUANTIZED_LM_BITSTREAM_VERSION {
+    let meta = parse_bundle(bundle_json)?;
+    // The header names the model by the hash of the file that identifies it:
+    // the q8 weights for `acv=2`, and the LM extension (which itself names
+    // the q8 file) for `acv=5`.
+    if (bitstream_version == FINE_GRID_LM_BITSTREAM_VERSION) != weights.starts_with(EXTENSION_MAGIC)
+    {
         return Err(to_js_error(format!(
-            "only q8 acv={} is supported, got acv={bitstream_version}",
-            QUANTIZED_LM_BITSTREAM_VERSION
+            "an acv={bitstream_version} header must be built from {}",
+            if bitstream_version == FINE_GRID_LM_BITSTREAM_VERSION {
+                "the bundle's LM extension file, not its q8 weights"
+            } else {
+                "the bundle's q8 LM weights, not an LM extension file"
+            },
         )));
     }
-    let meta = parse_bundle(bundle_json)?;
-    let mut metadata =
-        EcdcMetadata::from_bundle(&meta, audio_length, None, Some(stable_hash_hex(weights)));
+    let mut metadata = EcdcMetadata::from_bundle_with_bitstream_version(
+        &meta,
+        audio_length,
+        None,
+        Some(stable_hash_hex(weights)),
+        bitstream_version,
+    )
+    .map_err(to_js_error)?;
     if fixed_frame_length {
         // For recognised fixed-context bundles the model/code window
         // always spans the full bundle frame_length (e.g. 203), never a
@@ -491,6 +507,7 @@ pub fn lm_ecdc_chunk(payload: &[u8]) -> Result<Vec<u8>, JsValue> {
     Ok(out)
 }
 
+/// Entropy-codes one frame as an `acv=2` chunk.
 #[wasm_bindgen(js_name = lmEcdcChunkFromFrame)]
 pub fn lm_ecdc_chunk_from_frame(
     bundle_json: &str,
@@ -498,6 +515,30 @@ pub fn lm_ecdc_chunk_from_frame(
     scale: f32,
     codes: &[u16],
     frame_length: usize,
+) -> Result<Vec<u8>, JsValue> {
+    lm_ecdc_chunk_from_frame_with_bitstream_version(
+        bundle_json,
+        weights,
+        scale,
+        codes,
+        frame_length,
+        QUANTIZED_LM_BITSTREAM_VERSION,
+        None,
+    )
+}
+
+/// Entropy-codes one frame as a chunk of the given entropy version, which
+/// must be the `acv` of the header the chunk is written under. `acv=5` needs
+/// `extension`, the bundle's LM extension file.
+#[wasm_bindgen(js_name = lmEcdcChunkFromFrameWithBitstreamVersion)]
+pub fn lm_ecdc_chunk_from_frame_with_bitstream_version(
+    bundle_json: &str,
+    weights: &[u8],
+    scale: f32,
+    codes: &[u16],
+    frame_length: usize,
+    bitstream_version: u8,
+    extension: Option<Vec<u8>>,
 ) -> Result<Vec<u8>, JsValue> {
     let meta = parse_bundle(bundle_json)?;
     validate_lm_metadata(&meta).map_err(to_js_error)?;
@@ -516,7 +557,13 @@ pub fn lm_ecdc_chunk_from_frame(
 
     validate_encoded_frame_length(&meta, frame_length).map_err(to_js_error)?;
 
-    let mut encoder = QuantizedLmChunkEncoder::new(bundle_json, weights, scale)?;
+    let mut encoder = QuantizedLmChunkEncoder::new(
+        bundle_json,
+        weights,
+        scale,
+        Some(bitstream_version),
+        extension,
+    )?;
     for step in 0..frame_length {
         let mut step_codes = Vec::with_capacity(meta.num_codebooks);
         for codebook in 0..meta.num_codebooks {
@@ -528,9 +575,22 @@ pub fn lm_ecdc_chunk_from_frame(
     lm_ecdc_chunk(&payload)
 }
 
+/// Splits a stream into its chunks. Without `versioned`, only `acv=2` streams
+/// are accepted, so a caller that builds chunk decoders without a version
+/// fails loudly instead of decoding wrong codes. A caller that passes
+/// `metadata.acv` to each `QuantizedLmChunkDecoder` sets `versioned` to true.
 #[wasm_bindgen(js_name = lmEcdcDecodeChunks)]
-pub fn lm_ecdc_decode_chunks(bundle_json: &str, payload: &[u8]) -> Result<JsValue, JsValue> {
-    let chunks = crate::chunk_decode::lm_ecdc_decode_chunks(bundle_json, payload).map_err(to_js_error)?;
+pub fn lm_ecdc_decode_chunks(
+    bundle_json: &str,
+    payload: &[u8],
+    versioned: Option<bool>,
+) -> Result<JsValue, JsValue> {
+    let chunks = if versioned.unwrap_or(false) {
+        crate::chunk_decode::lm_ecdc_decode_chunks_versioned(bundle_json, payload)
+    } else {
+        crate::chunk_decode::lm_ecdc_decode_chunks(bundle_json, payload)
+    }
+    .map_err(to_js_error)?;
     to_js_value(&chunks)
 }
 
@@ -544,22 +604,32 @@ pub struct QuantizedLmChunkEncoder {
     encoder: ArithmeticEncoder,
     probability_scratch: ProbabilityScratch,
     cdf_scratch: CdfScratch,
+    frame_scratch: FrameCodingScratch,
     prefix: Vec<u8>,
     pushed_steps: usize,
+    bitstream_version: u8,
+    parameters: EntropyParameters,
 }
 
 #[wasm_bindgen]
 impl QuantizedLmChunkEncoder {
+    /// `bitstream_version` selects the entropy rules and must match the `acv`
+    /// of the header this chunk is written under. Omitted, it is `acv=2`.
+    /// `acv=5` needs `extension`, the bundle's LM extension file.
     #[wasm_bindgen(constructor)]
     pub fn new(
         bundle_json: &str,
         weights: &[u8],
         scale: f32,
+        bitstream_version: Option<u8>,
+        extension: Option<Vec<u8>>,
     ) -> Result<QuantizedLmChunkEncoder, JsValue> {
         let meta = parse_bundle(bundle_json)?;
         validate_lm_metadata(&meta).map_err(to_js_error)?;
-        let weights = QuantizedLmWeights::from_bytes(weights).map_err(to_js_error)?;
-        weights.validate_for_metadata(&meta).map_err(to_js_error)?;
+        let bitstream_version = bitstream_version.unwrap_or(QUANTIZED_LM_BITSTREAM_VERSION);
+        let parameters = entropy_parameters(&meta, bitstream_version).map_err(to_js_error)?;
+        let weights = load_lm_weights(&meta, weights, extension.as_deref(), bitstream_version)
+            .map_err(to_js_error)?;
         let lm_window_frame_length = weights.frame_length.max(1);
         let lm = QuantizedLm::new(weights);
         let state = lm.initial_state();
@@ -576,13 +646,16 @@ impl QuantizedLmChunkEncoder {
             encoder: ArithmeticEncoder::new(ARITHMETIC_TOTAL_RANGE_BITS).map_err(to_js_error)?,
             probability_scratch: ProbabilityScratch::default(),
             cdf_scratch: CdfScratch::default(),
+            frame_scratch: FrameCodingScratch::default(),
             prefix,
             pushed_steps: 0,
+            bitstream_version,
+            parameters,
         })
     }
 
     pub fn bitstream_version(&self) -> u8 {
-        QUANTIZED_LM_BITSTREAM_VERSION
+        self.bitstream_version
     }
 
     #[wasm_bindgen(js_name = lmWindowFrameLength)]
@@ -624,28 +697,28 @@ impl QuantizedLmChunkEncoder {
                 self.lm_window_frame_length
             );
         }
-        let logits = self
-            .lm
-            .forward_step_borrowed(&mut self.state, &self.input_symbols)?;
-        let pdf = probability_columns_from_flat_logits(
-            logits,
+        if symbols.len() != self.meta.num_codebooks {
+            anyhow::bail!(
+                "a frame has {} symbols, not {}",
+                self.meta.num_codebooks,
+                symbols.len(),
+            );
+        }
+        encode_frame_step(
+            &mut self.lm,
+            &mut self.state,
+            &self.input_symbols,
+            symbols,
             self.meta.lm_cardinality(),
-            self.meta.num_codebooks,
-            1,
             ProbabilityParameters {
                 tau: 1.0,
-                logit_step: self.meta.lm_entropy_logit_step(),
-                fp_scale: DEFAULT_FP_SCALE,
+                logit_step: self.parameters.logit_step,
+                fp_scale: self.parameters.fp_scale,
             },
+            self.parameters.min_range,
+            &mut self.encoder,
+            &mut self.frame_scratch,
             &mut self.probability_scratch,
-        )?;
-        self.encoder.push_valid_pdf_symbols_with_scratch(
-            pdf,
-            self.meta.lm_cardinality(),
-            self.meta.num_codebooks,
-            symbols,
-            DEFAULT_FP_SCALE,
-            DEFAULT_MIN_RANGE,
             &mut self.cdf_scratch,
         )?;
         for (dst, symbol) in self.input_symbols.iter_mut().zip(symbols.iter().copied()) {
@@ -680,9 +753,13 @@ pub struct QuantizedLmPairedChunkEncoder {
     derived_probability: ProbabilityScratch,
     primary_cdf: CdfScratch,
     derived_cdf: CdfScratch,
+    primary_frame: FrameCodingScratch,
+    derived_frame: FrameCodingScratch,
     primary_prefix: Vec<u8>,
     derived_prefix: Vec<u8>,
     pushed_steps: usize,
+    primary_parameters: EntropyParameters,
+    derived_parameters: EntropyParameters,
 }
 
 #[wasm_bindgen]
@@ -694,22 +771,34 @@ impl QuantizedLmPairedChunkEncoder {
         primary_weights: &[u8],
         derived_weights: &[u8],
         scale: f32,
+        bitstream_version: Option<u8>,
+        primary_extension: Option<Vec<u8>>,
+        derived_extension: Option<Vec<u8>>,
     ) -> Result<QuantizedLmPairedChunkEncoder, JsValue> {
         let primary_meta = parse_bundle(primary_bundle_json)?;
         let derived_meta = parse_bundle(derived_bundle_json)?;
+        let bitstream_version = bitstream_version.unwrap_or(QUANTIZED_LM_BITSTREAM_VERSION);
+        let primary_parameters =
+            entropy_parameters(&primary_meta, bitstream_version).map_err(to_js_error)?;
+        let derived_parameters =
+            entropy_parameters(&derived_meta, bitstream_version).map_err(to_js_error)?;
         validate_lm_metadata(&primary_meta).map_err(to_js_error)?;
         validate_lm_metadata(&derived_meta).map_err(to_js_error)?;
         validate_paired_lm_metadata(&primary_meta, &derived_meta).map_err(to_js_error)?;
-        let primary_weights =
-            QuantizedLmWeights::from_bytes(primary_weights).map_err(to_js_error)?;
-        let derived_weights =
-            QuantizedLmWeights::from_bytes(derived_weights).map_err(to_js_error)?;
-        primary_weights
-            .validate_for_metadata(&primary_meta)
-            .map_err(to_js_error)?;
-        derived_weights
-            .validate_for_metadata(&derived_meta)
-            .map_err(to_js_error)?;
+        let primary_weights = load_lm_weights(
+            &primary_meta,
+            primary_weights,
+            primary_extension.as_deref(),
+            bitstream_version,
+        )
+        .map_err(to_js_error)?;
+        let derived_weights = load_lm_weights(
+            &derived_meta,
+            derived_weights,
+            derived_extension.as_deref(),
+            bitstream_version,
+        )
+        .map_err(to_js_error)?;
         primary_weights
             .validate_prefix_compatible(&derived_weights)
             .map_err(to_js_error)?;
@@ -741,9 +830,13 @@ impl QuantizedLmPairedChunkEncoder {
             derived_probability: ProbabilityScratch::default(),
             primary_cdf: CdfScratch::default(),
             derived_cdf: CdfScratch::default(),
+            primary_frame: FrameCodingScratch::default(),
+            derived_frame: FrameCodingScratch::default(),
             primary_prefix,
             derived_prefix,
             pushed_steps: 0,
+            primary_parameters,
+            derived_parameters,
         })
     }
 
@@ -761,6 +854,7 @@ impl QuantizedLmPairedChunkEncoder {
         }
         let primary_symbols = symbols_from_codes(codes, &self.primary_meta).map_err(to_js_error)?;
         let derived_symbols = &primary_symbols[..self.derived_meta.num_codebooks];
+        let same_frame = self.lm.has_same_frame_term();
         let (primary_logits, derived_logits) = self
             .lm
             .forward_step_pair_borrowed(
@@ -770,6 +864,44 @@ impl QuantizedLmPairedChunkEncoder {
                 &self.derived_input,
             )
             .map_err(to_js_error)?;
+        if same_frame {
+            self.primary_frame.hold(primary_logits);
+            self.derived_frame.hold(derived_logits);
+            push_conditioned_frame(
+                &mut self.lm,
+                &mut self.primary_frame,
+                self.primary_meta.lm_cardinality(),
+                &primary_symbols,
+                ProbabilityParameters {
+                    tau: 1.0,
+                    logit_step: self.primary_parameters.logit_step,
+                    fp_scale: self.primary_parameters.fp_scale,
+                },
+                self.primary_parameters.min_range,
+                &mut self.primary_encoder,
+                &mut self.primary_probability,
+                &mut self.primary_cdf,
+            )
+            .map_err(to_js_error)?;
+            push_conditioned_frame(
+                &mut self.lm,
+                &mut self.derived_frame,
+                self.derived_meta.lm_cardinality(),
+                derived_symbols,
+                ProbabilityParameters {
+                    tau: 1.0,
+                    logit_step: self.derived_parameters.logit_step,
+                    fp_scale: self.derived_parameters.fp_scale,
+                },
+                self.derived_parameters.min_range,
+                &mut self.derived_encoder,
+                &mut self.derived_probability,
+                &mut self.derived_cdf,
+            )
+            .map_err(to_js_error)?;
+            self.advance_inputs(&primary_symbols);
+            return Ok(());
+        }
         let primary_pdf = probability_columns_from_flat_logits(
             primary_logits,
             self.primary_meta.lm_cardinality(),
@@ -777,8 +909,8 @@ impl QuantizedLmPairedChunkEncoder {
             1,
             ProbabilityParameters {
                 tau: 1.0,
-                logit_step: self.primary_meta.lm_entropy_logit_step(),
-                fp_scale: DEFAULT_FP_SCALE,
+                logit_step: self.primary_parameters.logit_step,
+                fp_scale: self.primary_parameters.fp_scale,
             },
             &mut self.primary_probability,
         )
@@ -790,8 +922,8 @@ impl QuantizedLmPairedChunkEncoder {
             1,
             ProbabilityParameters {
                 tau: 1.0,
-                logit_step: self.derived_meta.lm_entropy_logit_step(),
-                fp_scale: DEFAULT_FP_SCALE,
+                logit_step: self.derived_parameters.logit_step,
+                fp_scale: self.derived_parameters.fp_scale,
             },
             &mut self.derived_probability,
         )
@@ -802,8 +934,8 @@ impl QuantizedLmPairedChunkEncoder {
                 self.primary_meta.lm_cardinality(),
                 self.primary_meta.num_codebooks,
                 &primary_symbols,
-                DEFAULT_FP_SCALE,
-                DEFAULT_MIN_RANGE,
+                self.primary_parameters.fp_scale,
+                self.primary_parameters.min_range,
                 &mut self.primary_cdf,
             )
             .map_err(to_js_error)?;
@@ -813,26 +945,12 @@ impl QuantizedLmPairedChunkEncoder {
                 self.derived_meta.lm_cardinality(),
                 self.derived_meta.num_codebooks,
                 derived_symbols,
-                DEFAULT_FP_SCALE,
-                DEFAULT_MIN_RANGE,
+                self.derived_parameters.fp_scale,
+                self.derived_parameters.min_range,
                 &mut self.derived_cdf,
             )
             .map_err(to_js_error)?;
-        for (dst, symbol) in self
-            .primary_input
-            .iter_mut()
-            .zip(primary_symbols.iter().copied())
-        {
-            *dst = symbol + 1;
-        }
-        for (dst, symbol) in self
-            .derived_input
-            .iter_mut()
-            .zip(derived_symbols.iter().copied())
-        {
-            *dst = symbol + 1;
-        }
-        self.pushed_steps += 1;
+        self.advance_inputs(&primary_symbols);
         Ok(())
     }
 
@@ -875,6 +993,27 @@ impl QuantizedLmPairedChunkEncoder {
     }
 }
 
+impl QuantizedLmPairedChunkEncoder {
+    /// Makes this frame's symbols the LM input of the next step.
+    fn advance_inputs(&mut self, primary_symbols: &[usize]) {
+        for (dst, symbol) in self
+            .primary_input
+            .iter_mut()
+            .zip(primary_symbols.iter().copied())
+        {
+            *dst = symbol + 1;
+        }
+        for (dst, symbol) in self
+            .derived_input
+            .iter_mut()
+            .zip(primary_symbols.iter().copied())
+        {
+            *dst = symbol + 1;
+        }
+        self.pushed_steps += 1;
+    }
+}
+
 fn validate_paired_lm_metadata(
     primary: &FrameBundleMetadata,
     derived: &FrameBundleMetadata,
@@ -909,9 +1048,27 @@ pub struct QuantizedLmChunkDecoder {
 
 #[wasm_bindgen]
 impl QuantizedLmChunkDecoder {
+    /// `bitstream_version` is the `acv` of the stream header the chunk came
+    /// from. Omitted, it is `acv=2`. `acv=5` needs `extension`, the bundle's
+    /// LM extension file.
     #[wasm_bindgen(constructor)]
-    pub fn new(bundle_json: &str, weights: &[u8], payload: &[u8]) -> Result<QuantizedLmChunkDecoder, JsValue> {
-        Ok(Self { inner: crate::chunk_decode::QuantizedLmChunkDecoder::new(bundle_json, weights, payload).map_err(to_js_error)? })
+    pub fn new(
+        bundle_json: &str,
+        weights: &[u8],
+        payload: &[u8],
+        bitstream_version: Option<u8>,
+        extension: Option<Vec<u8>>,
+    ) -> Result<QuantizedLmChunkDecoder, JsValue> {
+        Ok(Self {
+            inner: crate::chunk_decode::QuantizedLmChunkDecoder::new_with_bitstream_version(
+                bundle_json,
+                weights,
+                extension.as_deref(),
+                payload,
+                bitstream_version.unwrap_or(QUANTIZED_LM_BITSTREAM_VERSION),
+            )
+            .map_err(to_js_error)?,
+        })
     }
     pub fn bitstream_version(&self) -> u8 { self.inner.bitstream_version() }
     #[wasm_bindgen(js_name = lmWindowFrameLength)]
@@ -1199,6 +1356,7 @@ mod tests {
             encode_model: "encode_frame.onnx".to_string(),
             decode_model: "decode_frame.onnx".to_string(),
             lm_quant_weight_model: Some("lm_weights_q8.bin".to_string()),
+            lm_extension_weight_model: None,
             lm_dim: Some(128),
             lm_num_layers: Some(1),
             lm_past_context: Some(0),
@@ -1263,6 +1421,7 @@ mod tests {
             encode_model: "encode_frame.onnx".to_string(),
             decode_model: "decode_frame.onnx".to_string(),
             lm_quant_weight_model: Some("lm_weights_q8.bin".to_string()),
+            lm_extension_weight_model: None,
             lm_dim: Some(128),
             lm_num_layers: Some(1),
             lm_past_context: Some(0),
@@ -1381,19 +1540,111 @@ mod tests {
         assert!(fixed_context_crop_concat(&meta, audio_length, &decoded, stride, context).is_err());
     }
 
+    /// The paired encoder shares one LM pass between two profiles. Each of
+    /// its streams must equal what a single encoder writes for that profile,
+    /// with and without the LM extension.
+    #[test]
+    fn paired_wasm_encoder_matches_two_single_encoders_for_every_version() {
+        let root = Path::new("dist/wasm-fixed-bundles/bundles");
+        let load = |name: &str| {
+            let dir = root.join(name);
+            let bundle_json = fs::read_to_string(dir.join("bundle.json")).ok()?;
+            let weights = fs::read(dir.join("lm_weights_q8.bin")).ok()?;
+            let extension = fs::read(dir.join("lm_extension_acv5.bin")).ok()?;
+            Some((bundle_json, weights, extension))
+        };
+        let (Some(primary), Some(derived)) = (
+            load("encodec_48khz_12kbps_1333ms"),
+            load("encodec_48khz_6kbps_1333ms"),
+        ) else {
+            eprintln!("skipping paired entropy test; fixed bundles are unavailable");
+            return;
+        };
+        let (codebooks, derived_codebooks, steps) = (8_usize, 4_usize, 6_usize);
+        let scale = f32::from_bits(0x3f12_3456);
+        let frames: Vec<Vec<u16>> = (0..steps)
+            .map(|time| {
+                (0..codebooks)
+                    .map(|codebook| ((time * 257 + codebook * 73 + 19) % 1024) as u16)
+                    .collect()
+            })
+            .collect();
+
+        for version in [
+            QUANTIZED_LM_BITSTREAM_VERSION,
+            crate::format::FINE_GRID_LM_BITSTREAM_VERSION,
+        ] {
+            let extension = |bundle: &(String, Vec<u8>, Vec<u8>)| {
+                (version == crate::format::FINE_GRID_LM_BITSTREAM_VERSION)
+                    .then(|| bundle.2.clone())
+            };
+            let single = |bundle: &(String, Vec<u8>, Vec<u8>), codebooks: usize| {
+                let mut encoder = QuantizedLmChunkEncoder::new(
+                    &bundle.0,
+                    &bundle.1,
+                    scale,
+                    Some(version),
+                    extension(bundle),
+                )
+                .unwrap();
+                for frame in &frames {
+                    encoder.push(&frame[..codebooks]).unwrap();
+                }
+                encoder.finish()
+            };
+
+            let mut paired = QuantizedLmPairedChunkEncoder::new(
+                &primary.0,
+                &derived.0,
+                &primary.1,
+                &derived.1,
+                scale,
+                Some(version),
+                extension(&primary),
+                extension(&derived),
+            )
+            .unwrap();
+            for frame in &frames {
+                paired.push(frame).unwrap();
+            }
+            // `finish` returns a JavaScript value; assemble the bytes here.
+            let mut paired_primary = std::mem::take(&mut paired.primary_prefix);
+            paired_primary.extend_from_slice(&paired.primary_encoder.finish());
+            let mut paired_derived = std::mem::take(&mut paired.derived_prefix);
+            paired_derived.extend_from_slice(&paired.derived_encoder.finish());
+
+            assert_eq!(paired_primary, single(&primary, codebooks), "acv={version}");
+            assert_eq!(
+                paired_derived,
+                single(&derived, derived_codebooks),
+                "acv={version}"
+            );
+        }
+    }
+
     #[test]
     fn native_and_wasm_entropy_paths_preserve_codebook_time_order() {
-        let bundle_dir = Path::new("onnx-bundles/encodec_48khz_12kbps_1333ms");
-        let bundle_path = bundle_dir.join("bundle.json");
-        let weights_path = bundle_dir.join("lm_weights_q8.bin");
-        if !bundle_path.exists() || !weights_path.exists() {
+        let Some(bundle_dir) = [
+            "onnx-bundles/encodec_48khz_12kbps_1333ms",
+            "dist/wasm-fixed-bundles/bundles/encodec_48khz_12kbps_1333ms",
+        ]
+        .into_iter()
+        .map(Path::new)
+        .find(|dir| dir.join("bundle.json").exists() && dir.join("lm_weights_q8.bin").exists()) else {
             eprintln!("skipping entropy parity test; fixed q8 bundle is unavailable");
             return;
-        }
+        };
+        let bundle_path = bundle_dir.join("bundle.json");
+        let weights_path = bundle_dir.join("lm_weights_q8.bin");
 
         let bundle_json = fs::read_to_string(bundle_path).unwrap();
         let metadata: FrameBundleMetadata = serde_json::from_str(&bundle_json).unwrap();
         let weights = fs::read(weights_path).unwrap();
+        // acv=5 runs the q8 weights with the bundle's extension applied.
+        let extension = metadata
+            .lm_extension_weight_model
+            .as_deref()
+            .map(|name| fs::read(bundle_dir.join(name)).unwrap());
         let steps = 4;
         let scale = f32::from_bits(0x3f12_3456);
         let mut codes = Array3::<i64>::zeros((1, metadata.num_codebooks, steps));
@@ -1404,49 +1655,110 @@ mod tests {
             }
         }
 
-        let mut native_lm =
-            PortableLmCodec::from_quantized_weights(metadata.clone(), &weights).unwrap();
-        let scales = Array2::from_elem((1, 1), scale);
-        let native_payload = encode_lm_chunk_payload(
-            &mut native_lm,
-            &codes,
-            &scales,
-            0,
-            steps,
-            DEFAULT_FP_SCALE,
-            DEFAULT_MIN_RANGE,
-            1.0,
-        )
-        .unwrap();
+        let mut payloads = Vec::new();
+        for version in [
+            QUANTIZED_LM_BITSTREAM_VERSION,
+            crate::format::FINE_GRID_LM_BITSTREAM_VERSION,
+        ] {
+            let fine = version == crate::format::FINE_GRID_LM_BITSTREAM_VERSION;
+            if fine && extension.is_none() {
+                eprintln!("skipping the acv=5 half; the bundle has no LM extension");
+                continue;
+            }
+            let version_extension = if fine { extension.clone() } else { None };
+            let parameters = entropy_parameters(&metadata, version).unwrap();
+            let mut native_lm = match &version_extension {
+                Some(extension) => {
+                    PortableLmCodec::from_weights_with_extension(metadata.clone(), &weights, extension)
+                        .unwrap()
+                        .with_bitstream_version(version)
+                        .unwrap()
+                }
+                None => PortableLmCodec::from_quantized_weights(metadata.clone(), &weights).unwrap(),
+            };
+            let scales = Array2::from_elem((1, 1), scale);
+            let native_payload = encode_lm_chunk_payload(
+                &mut native_lm,
+                &codes,
+                &scales,
+                0,
+                steps,
+                parameters,
+                1.0,
+            )
+            .unwrap();
 
-        let mut wasm_encoder = QuantizedLmChunkEncoder::new(&bundle_json, &weights, scale).unwrap();
+            let mut wasm_encoder =
+                QuantizedLmChunkEncoder::new(
+                &bundle_json,
+                &weights,
+                scale,
+                Some(version),
+                version_extension.clone(),
+            )
+            .unwrap();
+            assert_eq!(wasm_encoder.bitstream_version(), version);
+            for time in 0..steps {
+                let step_codes: Vec<u16> = (0..metadata.num_codebooks)
+                    .map(|codebook| codes[[0, codebook, time]] as u16)
+                    .collect();
+                wasm_encoder.push(&step_codes).unwrap();
+            }
+            let wasm_payload = wasm_encoder.finish();
+            assert_eq!(wasm_payload, native_payload);
+
+            let mut wasm_decoder =
+                QuantizedLmChunkDecoder::new(
+                &bundle_json,
+                &weights,
+                &native_payload,
+                Some(version),
+                version_extension.clone(),
+            )
+            .unwrap();
+            assert_eq!(wasm_decoder.scale().to_bits(), scale.to_bits());
+            for time in 0..steps {
+                let decoded = wasm_decoder.pull().unwrap();
+                let expected: Vec<u16> = (0..metadata.num_codebooks)
+                    .map(|codebook| codes[[0, codebook, time]] as u16)
+                    .collect();
+                assert_eq!(decoded, expected);
+            }
+
+            let mut bulk_decoder =
+                QuantizedLmChunkDecoder::new(
+                &bundle_json,
+                &weights,
+                &native_payload,
+                Some(version),
+                version_extension.clone(),
+            )
+            .unwrap();
+            let decoded = bulk_decoder.pull_all(steps).unwrap();
+            let codes_ref = &codes;
+            let expected: Vec<u16> = (0..metadata.num_codebooks)
+                .flat_map(|codebook| {
+                    (0..steps).map(move |time| codes_ref[[0, codebook, time]] as u16)
+                })
+                .collect();
+            assert_eq!(decoded, expected);
+            payloads.push(native_payload);
+        }
+
+        // An omitted version is acv=2, as every existing JavaScript caller expects.
+        let mut default_encoder =
+            QuantizedLmChunkEncoder::new(&bundle_json, &weights, scale, None, None).unwrap();
+        assert_eq!(default_encoder.bitstream_version(), QUANTIZED_LM_BITSTREAM_VERSION);
         for time in 0..steps {
             let step_codes: Vec<u16> = (0..metadata.num_codebooks)
                 .map(|codebook| codes[[0, codebook, time]] as u16)
                 .collect();
-            wasm_encoder.push(&step_codes).unwrap();
+            default_encoder.push(&step_codes).unwrap();
         }
-        let wasm_payload = wasm_encoder.finish();
-        assert_eq!(wasm_payload, native_payload);
-
-        let mut wasm_decoder =
-            QuantizedLmChunkDecoder::new(&bundle_json, &weights, &native_payload).unwrap();
-        assert_eq!(wasm_decoder.scale().to_bits(), scale.to_bits());
-        for time in 0..steps {
-            let decoded = wasm_decoder.pull().unwrap();
-            let expected: Vec<u16> = (0..metadata.num_codebooks)
-                .map(|codebook| codes[[0, codebook, time]] as u16)
-                .collect();
-            assert_eq!(decoded, expected);
+        assert_eq!(default_encoder.finish(), payloads[0]);
+        if let Some(fine_payload) = payloads.get(1) {
+            assert_ne!(&payloads[0], fine_payload);
         }
 
-        let mut bulk_decoder =
-            QuantizedLmChunkDecoder::new(&bundle_json, &weights, &native_payload).unwrap();
-        let decoded = bulk_decoder.pull_all(steps).unwrap();
-        let codes_ref = &codes;
-        let expected: Vec<u16> = (0..metadata.num_codebooks)
-            .flat_map(|codebook| (0..steps).map(move |time| codes_ref[[0, codebook, time]] as u16))
-            .collect();
-        assert_eq!(decoded, expected);
     }
 }

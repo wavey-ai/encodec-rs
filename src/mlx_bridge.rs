@@ -5,6 +5,7 @@ use std::os::raw::c_double;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::slice;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use anyhow::{bail, Context, Result};
 use ndarray::{s, Array2, Array3, ArrayView3, ShapeBuilder};
@@ -16,10 +17,38 @@ use crate::ecdc::{
 };
 use crate::ecdc::{encode_audio_view_to_dual_ecdc_with_options, DualEcdcEncodeResult};
 use crate::ecdc_presets::fixed_context_samples;
-use crate::format::{ecdc_chunk_layout_from_ms, segment_frame_length, segment_starts};
+use crate::format::{
+    ecdc_chunk_layout_from_ms, is_supported_bitstream_version, segment_frame_length,
+    segment_starts, DEFAULT_WRITE_BITSTREAM_VERSION,
+};
 use crate::metadata::FrameBundleMetadata;
 use crate::portable_lm::PortableLmCodec;
 use crate::portable_lm::PortablePairedLmCodec;
+
+/// Entropy coding version (`acv`) the encode entry points write. Decode needs
+/// no setting: it follows each stream's header.
+static ENCODE_BITSTREAM_VERSION: AtomicU8 = AtomicU8::new(DEFAULT_WRITE_BITSTREAM_VERSION);
+
+fn encode_bitstream_version() -> u8 {
+    ENCODE_BITSTREAM_VERSION.load(Ordering::Relaxed)
+}
+
+/// Selects the entropy coding version written by every later encode call in
+/// this process. Returns false, changing nothing, for an unsupported version.
+#[no_mangle]
+pub extern "C" fn encodec_rs_mlx_set_encode_bitstream_version(bitstream_version: u8) -> bool {
+    if !is_supported_bitstream_version(bitstream_version) {
+        return false;
+    }
+    ENCODE_BITSTREAM_VERSION.store(bitstream_version, Ordering::Relaxed);
+    true
+}
+
+/// The entropy coding version encode calls currently write.
+#[no_mangle]
+pub extern "C" fn encodec_rs_mlx_encode_bitstream_version() -> u8 {
+    encode_bitstream_version()
+}
 
 fn planar_f32le_byte_len(channels: usize, samples: usize) -> Result<usize> {
     channels
@@ -422,7 +451,8 @@ fn encode_audio_view(
     if !use_lm {
         bail!("use_lm=false is unsupported for q8 ECDC payloads in this build");
     }
-    let mut lm_codec = PortableLmCodec::from_dir(bundle_dir)?;
+    let mut lm_codec =
+        PortableLmCodec::from_dir(bundle_dir)?.with_bitstream_version(encode_bitstream_version())?;
     encode_audio_view_to_ecdc_with_options(
         &mut codec,
         &mut lm_codec,
@@ -457,6 +487,7 @@ fn encode_audio_view_dual(
         bail!("use_lm=false is unsupported for q8 ECDC payloads in this build");
     }
     let mut lm = PortablePairedLmCodec::from_dirs(primary_bundle_dir, derived_bundle_dir)?;
+    lm.set_bitstream_version(encode_bitstream_version())?;
     encode_audio_view_to_dual_ecdc_with_options(
         &mut codec,
         &mut lm,
@@ -493,7 +524,8 @@ fn encode_audio_view_to_path(
     }
     let chunk_layout = ecdc_chunk_layout_from_ms(&codec.metadata, chunk_ms)?;
     let total_chunks = segment_starts(audio.shape()[2], chunk_layout.stride).len();
-    let mut lm_codec = PortableLmCodec::from_dir(bundle_dir)?;
+    let mut lm_codec =
+        PortableLmCodec::from_dir(bundle_dir)?.with_bitstream_version(encode_bitstream_version())?;
     let mut output = File::create(output_path)
         .with_context(|| format!("failed to create {}", output_path.display()))?;
     let mut bytes_written = 0_usize;

@@ -3,6 +3,7 @@
   "name": "encodec_48khz_12kbps_1333ms",
   "bundleJson": "bundle.json",
   "lmWeights": "lm_weights_q8.bin",
+  "lmExtension": "lm_extension_acv5.bin",
   "runtime": {
     "schema_version": 1,
     "kind": "custom_wasm_simd",
@@ -35,12 +36,16 @@
   "profileBandwidthKbps": 12,
   "assets": {
     "bundle.json": {
-      "bytes": 2257,
-      "sha256": "2164d26114b4bffac720f22670399a20d37baacd1164b8914eb2524e836716bd"
+      "bytes": 2372,
+      "sha256": "5d804e2432950ea0ee2aa37731504e25831f7b51c8ad364874a6c721ad77a8e7"
     },
     "lm_weights_q8.bin": {
       "bytes": 10993572,
       "sha256": "b8c21d6650b62a0b8cd210c6e624dfbb30c3a3989466544b1f5e1df963eca517"
+    },
+    "lm_extension_acv5.bin": {
+      "bytes": 2204992,
+      "sha256": "41a5918814a9ebe6c8b7c99a625b6e8ce8f4818beeda10af383e2fb62072b6e0"
     },
     "encoder/metadata.json": {
       "bytes": 9249,

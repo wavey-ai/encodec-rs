@@ -337,12 +337,144 @@ repeated chunks:
 M bytes   payload
 ```
 
-The metadata records the model, audio length, codebook count, LM mode and q8
-weight hash; fixed containers record the LM frame length through `fl`. The q8
-entropy path uses bitstream version `acv=2`. Older raw payloads and
+The metadata records the model, audio length, codebook count, LM mode and LM
+weight hash; fixed containers record the LM frame length through `fl`. The
+`acv` field names the entropy rules, described below. Older raw payloads and
 floating-point LM payloads are not supported. Do not concatenate complete ECDC
-files — one file can already hold many independent chunks. The current `acv=2`
-envelope is repository-specific and is not the proposed Profile 1 container.
+files — one file can already hold many independent chunks. This envelope is
+repository-specific and is not the proposed Profile 1 container.
+
+### Entropy versions
+
+Two entropy versions share the arithmetic coder, chunk framing and codes. They
+differ in how sharply the LM's predictions reach the coder.
+
+| `acv` | LM weights | Logit grid | Probability scale (`fp`) | Written by default |
+| --- | --- | --- | --- | --- |
+| 2 | `lm_weights_q8.bin` | bundle `lm_entropy_logit_step` (2.1) | 2^13 | yes |
+| 5 | `lm_weights_q8.bin` + `lm_extension_acv5.bin` | 1/64 | 2^16 | no |
+
+`acv=5` is lossless against `acv=2`: both carry identical codes and scales, so
+the decoded PCM is bit-identical. Its files are smaller for three reasons:
+
+- **Finer grid.** The coarse 2.1 grid throws away most of what the LM
+  predicts. This is most of the gain, about 5.5%.
+- **Finer attention weights.** The extension file adds four low-order bits to
+  the LM's attention matrices, which is where the 8-bit rounding cost most.
+  About 0.3%.
+- **Same-frame term.** The LM predicts every codebook of a frame from earlier
+  frames only. The extension adds a correction to codebook `k` computed from
+  codebooks `0..k-1` of the same frame, built from the codec's own RVQ
+  vectors. About 0.5%.
+
+| Profile | Tracks | `acv=2` bytes | `acv=5` bytes | Change |
+| --- | ---: | ---: | ---: | ---: |
+| 3 kbps, 2 codebooks | 3 | 181,775 | 169,703 | −6.64% |
+| 6 kbps, 4 codebooks | 3 | 368,245 | 343,804 | −6.64% |
+| 12 kbps, 7 codebooks | 3 | 662,497 | 620,383 | −6.36% |
+| 12 kbps, 8 codebooks | 8 | 1,982,595 | 1,859,991 | −6.18% |
+| 24 kbps, 16 codebooks | 3 | 1,590,446 | 1,501,100 | −5.62% |
+
+These are whole-file sizes, headers and chunk framing included, for full
+tracks of one album: all eight at 12 kbps (1,579 s, 10.04 → 9.42 kbps) and
+three at the other profiles (604 s). At 12 kbps the grid alone gives −5.5% and
+the extension a further −0.8%. The two tracks kept out of the strength fit
+shrink as much as the six used for it (−6.13% against −6.20% at 12 kbps). One
+album is a narrow sample; expect the figure to move on other material.
+
+Decoders read both versions and follow the header. Encoders write `acv=2`
+unless told otherwise (`DEFAULT_WRITE_BITSTREAM_VERSION`), because a decoder
+built before `acv=5` rejects it. Ship decoders first, then switch writers:
+
+- CLI: `encodec-rs encode --bitstream-version 5 ...`
+- Rust: `PortableLmCodec::from_dir(dir)?.with_bitstream_version(5)?`
+- Apple: `EncodecEcdcBitstreamVersion.setEncodeVersion(5)`
+  (`encodec_rs_mlx_set_encode_bitstream_version`), process-wide
+- Browser encode: build the header with
+  `lmEcdcFixedHeaderForWeights(bundle, length, 5, lmExtensionBytes)` and pass
+  `bitstreamVersion: 5` and `lmExtension` in the encode messages (the runtime
+  then calls `lmEcdcChunkFromFrameWithBitstreamVersion`)
+
+A chunk carries no version of its own. Code that decodes chunks one at a time
+must pass the header's `acv`, and for `acv=5` the extension bytes, to each
+chunk decoder: `QuantizedLmChunkDecoder::new_with_bitstream_version` in Rust,
+the fourth and fifth constructor arguments in JavaScript (`lmExtension` for
+`createWebGpuEcdcDecoder`). The version-less calls (`lm_ecdc_decode_chunks`,
+`lmEcdcDecodeChunks(bundle, payload)`, `QuantizedLmChunkDecoder::new`) remain
+`acv=2` only and refuse an `acv=5` stream, since decoding it with the wrong
+rules returns wrong codes without an error. Use
+`lm_ecdc_decode_chunks_versioned` or
+`lmEcdcDecodeChunks(bundle, payload, true)` to accept both.
+
+#### The LM extension file
+
+`acv=5` runs the q8 LM with the bundle's extension applied. `bundle.json`
+names it in `lm_extension_weight_model`; a bundle without one reads and
+writes `acv=2` only. The file (magic `ELMX0001`) holds:
+
+- the CRC-32 and SHA-256 of the q8 file it was built for, so it is refused
+  for any other;
+- one `i8` residual plane per attention matrix. The refined weight is
+  `16 * q8 + residual`; both integer dot products are exact and are added as
+  integers before the one conversion to `f32`;
+- the same-frame term: per codebook, an `i16` input table and an `i8` output
+  matrix over a 64-dimensional subspace of the RVQ vectors.
+
+The term for codebook `k` is identical in every profile, so a lower profile's
+extended LM is still an exact prefix of a higher profile's and the paired
+encoder keeps working. With the term present the coder prices a frame one
+codebook at a time; the LM transformer still runs once per frame.
+
+| Profile | q8 weights | Extension |
+| --- | ---: | ---: |
+| 3 kbps | 4.80 MB | 1.00 MB |
+| 6 kbps | 6.86 MB | 1.40 MB |
+| 12 kbps, 7 codebooks | 9.96 MB | 2.00 MB |
+| 12 kbps | 10.99 MB | 2.20 MB |
+| 24 kbps | 19.26 MB | 3.81 MB |
+
+The header's `lmh` is the SHA-256 of the extension for `acv=5` (of the q8 file
+for `acv=2`), and a decoder refuses a stream whose `lmh` does not match its
+own file. Rebuilding the extension with other inputs therefore strands every
+`acv=5` file already written: treat a change as a new bitstream version.
+
+The committed extensions were built by
+
+```bash
+node scripts/build-lm-extensions.mjs --float-weights <lm_weights.bin>
+```
+
+from the unquantised LM weights (`ELMW0001`) the q8 files were made from. The
+script records the same-frame strengths, which were fitted on six tracks of
+one album with two more held out. It also updates each `bundle.json` and
+`manifest.json`. Run it again after `scripts/build_wasm_fixed_bundles.sh` if
+the q8 weights change.
+
+#### Cost and qualification
+
+The extension adds 1.0 to 3.8 MB to a bundle's download (10.4 MB across the
+five committed bundles) and about a third more LM arithmetic per frame at
+12 kbps. Measured natively on an Apple M4, on a machine that was also running
+other jobs:
+
+| Stage, per 1.33 s chunk | `acv=2` | `acv=5` | Change |
+| --- | ---: | ---: | ---: |
+| Entropy decode, 6 kbps | 37.1 ms | 41.0 ms | +11% |
+| Entropy decode, 12 kbps | 49.8 ms | 54.9 ms | +10% |
+| Entropy decode, 24 kbps | 82.6 ms | 85.2 ms | +3% |
+
+A whole 168 s track at 12 kbps encodes in 29.7 s as `acv=2` and 30.3 s as
+`acv=5`, and decodes in 28.3 s and 29.4 s, because the neural codec dominates
+both. The scalar (non-SIMD) WebAssembly path is far slower for either
+version; it has not been timed.
+
+`acv=5` round trips exactly on Apple silicon (both the dot-product and plain
+NEON kernels), and a WebAssembly build of the entropy decoder, scalar and
+SIMD, run under Node decodes natively written streams to the same codes. It
+has not been run on x86-64 or in a browser. Qualify it there before writing
+it in production, as was done for `acv=2`. `dist/wasm-fixed-bundles/pkg` and
+the runtime scripts beside it predate `acv=5` and must be rebuilt before the
+browser runtime can read or write it.
 
 ## Release bundle layout
 
@@ -370,6 +502,7 @@ dist/wasm-fixed-bundles/
   bundles/<profile>/
     bundle.json
     lm_weights_q8.bin
+    lm_extension_acv5.bin   (acv=5 only; see "The LM extension file")
     manifest.json
     encoder/  metadata.json, weights.json, weights.f32le, encodec-encoder*.wasm/mjs
     decoder/  metadata.json, weights.json, weights.f32le, encodec-convtranspose*.wasm/mjs

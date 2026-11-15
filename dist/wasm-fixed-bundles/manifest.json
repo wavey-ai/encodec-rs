@@ -22,6 +22,7 @@
       "name": "encodec_48khz_3kbps_1333ms",
       "bundleJson": "bundle.json",
       "lmWeights": "lm_weights_q8.bin",
+      "lmExtension": "lm_extension_acv5.bin",
       "runtime": {
         "schema_version": 1,
         "kind": "custom_wasm_simd",
@@ -57,6 +58,7 @@
       "name": "encodec_48khz_6kbps_1333ms",
       "bundleJson": "bundle.json",
       "lmWeights": "lm_weights_q8.bin",
+      "lmExtension": "lm_extension_acv5.bin",
       "runtime": {
         "schema_version": 1,
         "kind": "custom_wasm_simd",
@@ -92,6 +94,7 @@
       "name": "encodec_48khz_12kbps_1333ms",
       "bundleJson": "bundle.json",
       "lmWeights": "lm_weights_q8.bin",
+      "lmExtension": "lm_extension_acv5.bin",
       "runtime": {
         "schema_version": 1,
         "kind": "custom_wasm_simd",
@@ -127,6 +130,7 @@
       "name": "encodec_48khz_12kbps_7cb_1333ms",
       "bundleJson": "bundle.json",
       "lmWeights": "lm_weights_q8.bin",
+      "lmExtension": "lm_extension_acv5.bin",
       "runtime": {
         "schema_version": 1,
         "kind": "custom_wasm_simd",
@@ -163,6 +167,7 @@
       "name": "encodec_48khz_24kbps_1333ms",
       "bundleJson": "bundle.json",
       "lmWeights": "lm_weights_q8.bin",
+      "lmExtension": "lm_extension_acv5.bin",
       "runtime": {
         "schema_version": 1,
         "kind": "custom_wasm_simd",

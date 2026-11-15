@@ -165,6 +165,12 @@ for bundle_name in "${bundle_names[@]}"; do
   cp "$kernel_decoder/encodec-convtranspose-relaxed.mjs" "$bundle_out/decoder/"
   cp "$kernel_decoder/encodec-convtranspose-relaxed.wasm" "$bundle_out/decoder/"
   cp "$source_root/lm_weights_q8.bin" "$bundle_out/lm_weights_q8.bin"
+  # The acv=5 LM extension is built from the q8 weights by
+  # scripts/build-lm-extensions.mjs. Carry it over when the source bundle has
+  # one; an extension already in the output is kept by the finalize step.
+  if [[ -f "$source_root/lm_extension_acv5.bin" ]]; then
+    cp "$source_root/lm_extension_acv5.bin" "$bundle_out/lm_extension_acv5.bin"
+  fi
 done
 
 node "$ROOT/scripts/finalize-custom-wasm-bundles.mjs" \

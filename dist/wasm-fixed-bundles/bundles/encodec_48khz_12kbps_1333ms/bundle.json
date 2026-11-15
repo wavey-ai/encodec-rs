@@ -16,6 +16,7 @@
   "codebook_cardinality": 1024,
   "lm_cardinality": 1024,
   "lm_quant_weight_model": "lm_weights_q8.bin",
+  "lm_extension_weight_model": "lm_extension_acv5.bin",
   "lm_dim": 200,
   "lm_num_layers": 5,
   "lm_past_context": 525,
@@ -43,6 +44,9 @@
   },
   "bitneedle_player_assets": {
     "lm_weights_q8.bin": {
+      "split": false
+    },
+    "lm_extension_acv5.bin": {
       "split": false
     },
     "encoder/metadata.json": {

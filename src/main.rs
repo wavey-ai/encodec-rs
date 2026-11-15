@@ -26,6 +26,35 @@ enum Commands {
         /// Bundle names to assemble, in manifest order.
         bundles: Vec<String>,
     },
+    /// Build the LM extension file that `acv=5` reads beside a bundle's q8
+    /// LM weights, and record it in the bundle's bundle.json.
+    #[cfg(feature = "ecdc")]
+    BuildLmExtension {
+        /// Bundle directory to extend: bundle.json and the q8 LM weights.
+        #[arg(long)]
+        bundle: std::path::PathBuf,
+        /// The float (`ELMW0001`) LM weights the q8 file was quantized from.
+        #[arg(long)]
+        float_weights: std::path::PathBuf,
+        /// Bundle whose encoder holds the full RVQ table. Use the profile
+        /// with the most codebooks for every bundle, so that each smaller
+        /// profile gets an exact prefix of the larger one's same-frame term.
+        #[arg(long)]
+        rvq_bundle: std::path::PathBuf,
+        /// Strength of the same-frame term for codebooks 1, 2, ... (comma
+        /// separated; codebook 0 has none). Omit to build without the term.
+        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+        strengths: Vec<f32>,
+        /// Dimension of the subspace the same-frame term is evaluated in.
+        #[arg(long, default_value_t = 64)]
+        same_frame_dim: usize,
+        /// Codebooks `1..N` define that subspace.
+        #[arg(long, default_value_t = 8)]
+        basis_codebooks: usize,
+        /// File name of the extension inside the bundle directory.
+        #[arg(long, default_value = "lm_extension_acv5.bin")]
+        output: String,
+    },
     /// Decode an ECDC payload with the native C neural decoder.
     #[cfg(all(feature = "ecdc", feature = "native-kernel"))]
     Decode {
@@ -51,6 +80,12 @@ enum Commands {
         /// Output ECDC file.
         #[arg(long)]
         output: std::path::PathBuf,
+        /// Entropy coding version (`acv`) to write: 2 is the long-standing
+        /// coder, 5 the finer coder (about 6% smaller, same audio). Version 5
+        /// needs the bundle's LM extension file, and decoders older than it
+        /// cannot read it.
+        #[arg(long, default_value_t = encodec_rs::format::DEFAULT_WRITE_BITSTREAM_VERSION)]
+        bitstream_version: u8,
     },
 }
 
@@ -66,6 +101,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             onnx_bundles_dir,
             bundles,
         } => fix_bundles(&out_dir, &onnx_bundles_dir, &bundles),
+        #[cfg(feature = "ecdc")]
+        Commands::BuildLmExtension {
+            bundle,
+            float_weights,
+            rvq_bundle,
+            strengths,
+            same_frame_dim,
+            basis_codebooks,
+            output,
+        } => build_lm_extension_file(
+            &bundle,
+            &float_weights,
+            &rvq_bundle,
+            &strengths,
+            same_frame_dim,
+            basis_codebooks,
+            &output,
+        )
+        .map_err(|error| format!("{error:#}").into()),
         #[cfg(all(feature = "ecdc", feature = "native-kernel"))]
         Commands::Decode {
             bundle,
@@ -77,8 +131,134 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             bundle,
             input,
             output,
-        } => encode_native(&bundle, &input, &output).map_err(|error| error.to_string().into()),
+            bitstream_version,
+        } => encode_native(&bundle, &input, &output, bitstream_version)
+            .map_err(|error| error.to_string().into()),
     }
+}
+
+// ---------------------------------------------------------------------------
+// LM extension: the acv=5 companion of a bundle's q8 LM weights.
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "ecdc")]
+#[allow(clippy::too_many_arguments)]
+fn build_lm_extension_file(
+    bundle_dir: &std::path::Path,
+    float_weights: &std::path::Path,
+    rvq_bundle: &std::path::Path,
+    strengths: &[f32],
+    same_frame_dim: usize,
+    basis_codebooks: usize,
+    output: &str,
+) -> anyhow::Result<()> {
+    use anyhow::{bail, Context};
+    use encodec_rs::lm_extension::{build_lm_extension, read_bundle_rvq_table, SameFrameSource};
+    use encodec_rs::metadata::FrameBundleMetadata;
+    use encodec_rs::quantized_lm::QuantizedLmWeights;
+    use encodec_rs::stable_hash::stable_hash_hex;
+
+    let bundle_path = bundle_dir.join("bundle.json");
+    let bundle_text = std::fs::read_to_string(&bundle_path)
+        .with_context(|| format!("failed to read {}", bundle_path.display()))?;
+    let bundle: FrameBundleMetadata = serde_json::from_str(&bundle_text)
+        .with_context(|| format!("failed to parse {}", bundle_path.display()))?;
+    bundle.validate_lm()?;
+    let base_name = bundle
+        .lm_quant_weight_model
+        .as_deref()
+        .context("bundle does not include lm_quant_weight_model")?;
+    let base = std::fs::read(bundle_dir.join(base_name))
+        .with_context(|| format!("failed to read {base_name} in {}", bundle_dir.display()))?;
+    let float = std::fs::read(float_weights)
+        .with_context(|| format!("failed to read {}", float_weights.display()))?;
+
+    let cardinality = bundle.lm_cardinality();
+    let (rvq, rvq_codebooks, rvq_dimension) = read_bundle_rvq_table(rvq_bundle, cardinality)?;
+    // The bundle's own codec must use a prefix of that table, or the term
+    // would be built from vectors this profile never decodes with.
+    let (own, own_codebooks, own_dimension) = read_bundle_rvq_table(bundle_dir, cardinality)?;
+    if own_dimension != rvq_dimension
+        || own_codebooks > rvq_codebooks
+        || own
+            .iter()
+            .zip(&rvq)
+            .any(|(left, right)| left.to_bits() != right.to_bits())
+    {
+        bail!(
+            "the RVQ table of {} is not a prefix of the one in {}",
+            bundle_dir.display(),
+            rvq_bundle.display(),
+        );
+    }
+    // Index 0 is unused; the command line lists codebooks 1 and up.
+    let mut all_strengths = vec![0.0_f32];
+    all_strengths.extend_from_slice(strengths);
+    let source = SameFrameSource {
+        rvq: &rvq,
+        rvq_dimension,
+        dimension: same_frame_dim,
+        basis_codebooks,
+        strengths: &all_strengths,
+    };
+    let (extension, report) = build_lm_extension(
+        &base,
+        &float,
+        (!strengths.is_empty()).then_some(&source),
+    )?;
+    // Refuse to write a file the runtime would not load.
+    QuantizedLmWeights::from_bytes_with_extension(&base, &extension)?
+        .validate_for_metadata(&bundle)?;
+
+    let output_path = bundle_dir.join(output);
+    std::fs::write(&output_path, &extension)
+        .with_context(|| format!("failed to write {}", output_path.display()))?;
+
+    // Record the file in bundle.json without disturbing its key order.
+    let entry = format!("\"lm_extension_weight_model\": \"{output}\",");
+    let mut lines: Vec<String> = bundle_text.lines().map(str::to_owned).collect();
+    if let Some(line) = lines
+        .iter_mut()
+        .find(|line| line.trim_start().starts_with("\"lm_extension_weight_model\""))
+    {
+        let indent = line.len() - line.trim_start().len();
+        *line = format!("{}{entry}", " ".repeat(indent));
+    } else {
+        let at = lines
+            .iter()
+            .position(|line| line.trim_start().starts_with("\"lm_quant_weight_model\""))
+            .context("bundle.json has no lm_quant_weight_model line to insert after")?;
+        if !lines[at].trim_end().ends_with(',') {
+            bail!("lm_quant_weight_model is the last key of bundle.json; cannot insert after it");
+        }
+        let indent = lines[at].len() - lines[at].trim_start().len();
+        lines.insert(at + 1, format!("{}{entry}", " ".repeat(indent)));
+    }
+    let updated = lines.join("\n") + "\n";
+    let reparsed: FrameBundleMetadata =
+        serde_json::from_str(&updated).context("updated bundle.json no longer parses")?;
+    if reparsed.lm_extension_weight_model.as_deref() != Some(output) {
+        bail!("updated bundle.json does not name the extension");
+    }
+    std::fs::write(&bundle_path, updated)
+        .with_context(|| format!("failed to write {}", bundle_path.display()))?;
+
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "bundle": bundle_dir.display().to_string(),
+            "extension": output,
+            "bytes": extension.len(),
+            "sha256": stable_hash_hex(&extension),
+            "codebooks": report.codebooks,
+            "attentionWeights": report.attention_weights,
+            "requantizationMismatches": report.requantization_mismatches,
+            "largestResidual": report.largest_residual,
+            "sameFrameDimension": report.same_frame_dimension,
+            "subspaceEnergy": report.subspace_energy,
+        }))?
+    );
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -229,10 +409,11 @@ fn encode_native(
     bundle_dir: &std::path::Path,
     input: &std::path::Path,
     output: &std::path::Path,
+    bitstream_version: u8,
 ) -> anyhow::Result<()> {
     use anyhow::{bail, Context};
     use encodec_rs::ecdc::{
-        encode_ecdc_header_with_options, encode_ecdc_segment_batch_with_options, LmCodec,
+        encode_ecdc_header_with_bitstream_version, encode_ecdc_segment_batch_with_options, LmCodec,
     };
     use encodec_rs::ecdc_presets::fixed_context_samples;
     use encodec_rs::format::segment_starts;
@@ -264,12 +445,19 @@ fn encode_native(
     }
 
     let mut codec = NativeFrameCodec::from_bundle_dir_with_encoder(bundle_dir)?;
-    let mut lm_codec = PortableLmCodec::from_dir(bundle_dir)?;
+    let mut lm_codec = PortableLmCodec::from_dir(bundle_dir)?.with_bitstream_version(bitstream_version)?;
     let lm_hash = lm_codec
         .bitstream_lm_hash()
         .map(str::to_owned)
         .context("bundle LM does not expose its weight hash")?;
-    let header = encode_ecdc_header_with_options(&codec, frames, None, Some(lm_hash), None)?;
+    let header = encode_ecdc_header_with_bitstream_version(
+        &codec,
+        frames,
+        None,
+        Some(lm_hash),
+        None,
+        lm_codec.bitstream_version(),
+    )?;
     let context = fixed_context_samples(bundle.segment_samples, bundle.segment_stride)?
         .context("the native encode CLI supports fixed-context bundles only")?;
 

@@ -23,6 +23,9 @@ pub struct FrameBundleMetadata {
     pub decode_model: String,
     #[serde(default)]
     pub lm_quant_weight_model: Option<String>,
+    /// The `ELMX0001` extension applied to the q8 weights for `acv=5`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lm_extension_weight_model: Option<String>,
     #[serde(default)]
     pub lm_dim: Option<usize>,
     #[serde(default)]
@@ -114,6 +117,9 @@ impl FrameBundleMetadata {
             .ok_or_else(|| anyhow::anyhow!("bundle is missing lm_quant_weight_model"))?;
         if weight_model.is_empty() {
             bail!("bundle lm_quant_weight_model must not be empty");
+        }
+        if self.lm_extension_weight_model.as_deref() == Some("") {
+            bail!("bundle lm_extension_weight_model must not be empty");
         }
         if let Some(logit_step) = self.lm_logit_step {
             if !logit_step.is_finite() || logit_step <= 0.0 {

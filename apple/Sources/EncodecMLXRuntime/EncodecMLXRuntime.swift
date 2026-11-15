@@ -146,6 +146,31 @@ public enum EncodecMLXRuntimeError: Error, LocalizedError, Sendable {
     }
 }
 
+/// The entropy coding version (`acv`) the native encoder writes.
+///
+/// The setting is process-wide and applies to every later encode call.
+/// Decoding follows each stream's header and needs no setting. Version 2 is
+/// the default; version 5 is about 6% smaller for the same audio but cannot
+/// be read by decoders that predate it. Version 5 also needs the bundle's LM
+/// extension file (`lm_extension_weight_model` in `bundle.json`): encoding or
+/// decoding it with a bundle that has none throws.
+public enum EncodecEcdcBitstreamVersion {
+    public static let quantizedLm: UInt8 = 2
+    public static let fineGrid: UInt8 = 5
+
+    public static var encodeVersion: UInt8 {
+        encodec_rs_mlx_encode_bitstream_version()
+    }
+
+    public static func setEncodeVersion(_ version: UInt8) throws {
+        guard encodec_rs_mlx_set_encode_bitstream_version(version) else {
+            throw EncodecMLXRuntimeError.unsupportedBundle(
+                "Unsupported ECDC bitstream version: \(version)"
+            )
+        }
+    }
+}
+
 public protocol EncodecFrameBackend {
     var metadata: EncodecFrameMetadata { get }
 

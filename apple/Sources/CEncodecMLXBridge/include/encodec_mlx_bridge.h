@@ -2,6 +2,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -157,6 +158,15 @@ EncodecRsMlxByteResult encodec_rs_mlx_decode_ecdc_planar_f32le_to_path(
     const char *progress_path,
     EncodecRsMlxFrameCallbacks callbacks
 );
+
+// Entropy coding version (`acv`) written by every later encode call in this
+// process: 2 (default) or 5 (about 6% smaller, same audio). Version 5 needs
+// the bundle's LM extension file (`lm_extension_weight_model` in bundle.json);
+// encoding or decoding it with a bundle that has none fails with an error.
+// Returns false and changes nothing for an unsupported version. Decoding
+// follows each stream's header and needs no setting.
+bool encodec_rs_mlx_set_encode_bitstream_version(uint8_t bitstream_version);
+uint8_t encodec_rs_mlx_encode_bitstream_version(void);
 
 void encodec_rs_mlx_free_string(char *value);
 void encodec_rs_mlx_free_bytes(unsigned char *ptr, size_t len);

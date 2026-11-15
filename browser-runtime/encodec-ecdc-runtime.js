@@ -84,8 +84,22 @@ function normalizeEncodeMessage(payload = {}) {
       Math.floor(Number(payload.segmentFrameLength) || 0),
     ),
     lmWeights: payload.lmWeights,
+    // The bundle's `lm_extension_weight_model` file. Needed for acv=5 only.
+    lmExtension: payload.lmExtension,
     bundleJson: typeof payload.bundleJson === "string" ? payload.bundleJson : "",
+    // The entropy version of the stream this chunk belongs to. It must equal
+    // the `acv` of the header the caller writes; omitted, the chunk is acv=2.
+    bitstreamVersion: normalizeBitstreamVersion(payload.bitstreamVersion),
   };
+}
+
+function normalizeBitstreamVersion(value) {
+  if (value === undefined || value === null) return undefined;
+  const version = Number(value);
+  if (!Number.isInteger(version) || version < 0 || version > 255) {
+    throw new Error(`bitstreamVersion must be an integer in 0..=255, got ${value}`);
+  }
+  return version;
 }
 
 export function createEncodecEcdcRuntime({
@@ -201,6 +215,7 @@ export function createEncodecEcdcRuntime({
         bundleConfig: null,
         bundleRoot: "",
         lmWeights: null,
+        lmExtension: null,
       };
       encodeJobState.set(key, state);
     }
@@ -222,6 +237,9 @@ export function createEncodecEcdcRuntime({
     }
     if (data.lmWeights) {
       state.lmWeights = normalizeBytes(data.lmWeights, "lmWeights");
+    }
+    if (data.lmExtension) {
+      state.lmExtension = normalizeBytes(data.lmExtension, "lmExtension");
     }
   }
 
@@ -275,13 +293,37 @@ export function createEncodecEcdcRuntime({
       );
     }
     const scale = Number.isFinite(encoded.scale) ? encoded.scale : 1;
-    const chunk = encodecModule.lmEcdcChunkFromFrame(
-      state.bundleJson,
-      state.lmWeights,
-      scale,
-      toU16Codes(encoded.codes, data.segmentIndex),
-      data.segmentFrameLength,
-    );
+    const codes = toU16Codes(encoded.codes, data.segmentIndex);
+    let chunk;
+    if (data.bitstreamVersion === undefined || data.bitstreamVersion === 2) {
+      chunk = encodecModule.lmEcdcChunkFromFrame(
+        state.bundleJson,
+        state.lmWeights,
+        scale,
+        codes,
+        data.segmentFrameLength,
+      );
+    } else {
+      if (typeof encodecModule.lmEcdcChunkFromFrameWithBitstreamVersion !== "function") {
+        throw new Error(
+          `This encodec-rs WASM build cannot write acv=${data.bitstreamVersion}. Rebuild the fixed bundles.`,
+        );
+      }
+      if (data.bitstreamVersion === 5 && !state.lmExtension?.byteLength) {
+        throw new Error(
+          "lmExtension was not provided for this encode job; acv=5 needs the bundle's lm_extension_weight_model file.",
+        );
+      }
+      chunk = encodecModule.lmEcdcChunkFromFrameWithBitstreamVersion(
+        state.bundleJson,
+        state.lmWeights,
+        scale,
+        codes,
+        data.segmentFrameLength,
+        data.bitstreamVersion,
+        state.lmExtension ?? undefined,
+      );
+    }
     return chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
   }
 

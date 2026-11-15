@@ -211,6 +211,10 @@ def main() -> None:
     lm_weights = bundle / "lm_weights_q8.bin"
     if lm_weights.exists():
         shutil.copy2(lm_weights, output / "lm_weights_q8.bin")
+    # acv=5 streams need the LM extension that goes with the q8 weights.
+    lm_extension_name = json.loads(bundle_json.read_text()).get("lm_extension_weight_model")
+    if lm_extension_name:
+        shutil.copy2(bundle / lm_extension_name, output / lm_extension_name)
 
     models = {
         "encode_frame": export_model(bundle, output, "encode_frame"),

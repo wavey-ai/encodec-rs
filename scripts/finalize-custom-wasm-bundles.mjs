@@ -16,6 +16,7 @@ if (process.argv.length < 4) {
   process.exit(2);
 }
 
+const LM_EXTENSION = "lm_extension_acv5.bin";
 const repoRoot = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const outputRoot = path.resolve(process.argv[2]);
 const bundleNames = process.argv.slice(3);
@@ -47,8 +48,14 @@ for (const name of bundleNames) {
       fallback_kernel: "encodec-convtranspose.mjs",
     },
   };
+  // The acv=5 LM extension is optional: bundles without it read and write
+  // acv=2 only. See scripts/build-lm-extensions.mjs.
+  const lmExtension = existsSync(path.join(bundleRoot, LM_EXTENSION))
+    ? LM_EXTENSION
+    : null;
   const requiredAssets = [
     "lm_weights_q8.bin",
+    ...(lmExtension ? [lmExtension] : []),
     ...runtimeAssets(customRuntime.encoder).map((asset) => `encoder/${asset}`),
     ...runtimeAssets(customRuntime.decoder).map((asset) => `decoder/${asset}`),
   ];
@@ -58,8 +65,9 @@ for (const name of bundleNames) {
     }
   }
 
+  const { lm_extension_weight_model: _sourceExtension, ...sourceFields } = sourceBundle;
   const bundle = {
-    ...sourceBundle,
+    ...withLmExtension(sourceFields, lmExtension),
     encode_model: "encoder/metadata.json",
     decode_model: "decoder/metadata.json",
     custom_wasm_runtime: customRuntime,
@@ -85,6 +93,7 @@ for (const name of bundleNames) {
     name,
     bundleJson: "bundle.json",
     lmWeights: "lm_weights_q8.bin",
+    ...(lmExtension ? { lmExtension } : {}),
     runtime: customRuntime,
     modelName: bundle.model_name,
     bandwidthKbps: bundle.bandwidth_kbps,
@@ -145,6 +154,21 @@ function runtimeAssets(runtime) {
     runtime.fallback_kernel,
     fallbackWasm,
   ];
+}
+
+// Names the extension right after the q8 weights it belongs to.
+function withLmExtension(bundle, lmExtension) {
+  if (!lmExtension) {
+    return bundle;
+  }
+  const result = {};
+  for (const [key, value] of Object.entries(bundle)) {
+    result[key] = value;
+    if (key === "lm_quant_weight_model") {
+      result.lm_extension_weight_model = lmExtension;
+    }
+  }
+  return result;
 }
 
 function writeJson(file, value) {

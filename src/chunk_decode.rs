@@ -3,16 +3,15 @@
 use crate::arithmetic::{ArithmeticDecoder, CdfScratch};
 use crate::binary::{read_chunk_payload, read_ecdc_header, read_exactly};
 use crate::ecdc_presets::fixed_context_samples;
-use crate::entropy::{
-    probability_columns_from_flat_logits, ProbabilityParameters, ProbabilityScratch,
-};
+use crate::entropy::{ProbabilityParameters, ProbabilityScratch};
 use crate::format::{
-    ecdc_chunk_layout_for_chunk_count, ecdc_lm_frame_length, segment_starts, validate_metadata,
-    EcdcMetadata, ARITHMETIC_TOTAL_RANGE_BITS, DEFAULT_FP_SCALE, DEFAULT_MIN_RANGE,
+    ecdc_chunk_layout_for_chunk_count, ecdc_lm_frame_length, entropy_parameters, segment_starts,
+    validate_metadata, EcdcMetadata, EntropyParameters, ARITHMETIC_TOTAL_RANGE_BITS,
     QUANTIZED_LM_BITSTREAM_VERSION,
 };
+use crate::frame_coding::{decode_frame_step, load_lm_weights, FrameCodingScratch};
 use crate::metadata::FrameBundleMetadata;
-use crate::quantized_lm::{QuantizedLm, QuantizedLmState, QuantizedLmWeights};
+use crate::quantized_lm::{QuantizedLm, QuantizedLmState};
 use std::io::Cursor;
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -31,7 +30,33 @@ pub struct LmEcdcChunks {
     pub chunks: Vec<LmEcdcChunk>,
 }
 
+/// Splits an `acv=2` stream into its chunks.
+///
+/// Callers of this function build chunk decoders with
+/// [`QuantizedLmChunkDecoder::new`], which assumes `acv=2`. A stream written
+/// with another version would decode to wrong codes without any error, so it
+/// is refused here. Use [`lm_ecdc_decode_chunks_versioned`] to accept it.
 pub fn lm_ecdc_decode_chunks(
+    bundle_json: &str,
+    payload: &[u8],
+) -> Result<LmEcdcChunks, anyhow::Error> {
+    let chunks = lm_ecdc_decode_chunks_versioned(bundle_json, payload)?;
+    if chunks.metadata.bitstream_version != QUANTIZED_LM_BITSTREAM_VERSION {
+        return Err(anyhow::anyhow!(format!(
+            "ECDC stream is acv={}; this caller only decodes acv={}. Split it with \
+             lm_ecdc_decode_chunks_versioned and pass that version to each chunk decoder",
+            chunks.metadata.bitstream_version, QUANTIZED_LM_BITSTREAM_VERSION,
+        )));
+    }
+    Ok(chunks)
+}
+
+/// Splits a stream of any supported entropy version into its chunks.
+///
+/// The caller must decode each chunk with
+/// [`QuantizedLmChunkDecoder::new_with_bitstream_version`], passing
+/// `metadata.bitstream_version` from the result.
+pub fn lm_ecdc_decode_chunks_versioned(
     bundle_json: &str,
     payload: &[u8],
 ) -> Result<LmEcdcChunks, anyhow::Error> {
@@ -91,20 +116,47 @@ pub struct QuantizedLmChunkDecoder {
     decoder: ArithmeticDecoder,
     probability_scratch: ProbabilityScratch,
     cdf_scratch: CdfScratch,
+    frame_scratch: FrameCodingScratch,
     scale: f32,
     pulled_steps: usize,
+    bitstream_version: u8,
+    parameters: EntropyParameters,
 }
 
 impl QuantizedLmChunkDecoder {
+    /// Decodes one `acv=2` chunk. A chunk carries no version of its own, so
+    /// pass the stream header's `acv`, and the LM extension it needs, to
+    /// [`QuantizedLmChunkDecoder::new_with_bitstream_version`] for any other.
     pub fn new(
         bundle_json: &str,
         weights: &[u8],
         payload: &[u8],
     ) -> Result<QuantizedLmChunkDecoder, anyhow::Error> {
+        Self::new_with_bitstream_version(
+            bundle_json,
+            weights,
+            None,
+            payload,
+            QUANTIZED_LM_BITSTREAM_VERSION,
+        )
+    }
+
+    /// Decodes one chunk of a stream whose header says `bitstream_version`.
+    ///
+    /// `weights` is the bundle's q8 file. `acv=5` also needs `extension`, the
+    /// file the bundle names as `lm_extension_weight_model`; `acv=2` ignores
+    /// it.
+    pub fn new_with_bitstream_version(
+        bundle_json: &str,
+        weights: &[u8],
+        extension: Option<&[u8]>,
+        payload: &[u8],
+        bitstream_version: u8,
+    ) -> Result<QuantizedLmChunkDecoder, anyhow::Error> {
         let meta = parse_bundle(bundle_json)?;
         validate_lm_metadata(&meta)?;
-        let weights = QuantizedLmWeights::from_bytes(weights)?;
-        weights.validate_for_metadata(&meta)?;
+        let parameters = entropy_parameters(&meta, bitstream_version)?;
+        let weights = load_lm_weights(&meta, weights, extension, bitstream_version)?;
         let lm_window_frame_length = weights.frame_length.max(1);
         let lm = QuantizedLm::new(weights);
         let state = lm.initial_state();
@@ -126,13 +178,16 @@ impl QuantizedLmChunkDecoder {
             decoder: ArithmeticDecoder::new(encoded, ARITHMETIC_TOTAL_RANGE_BITS)?,
             probability_scratch: ProbabilityScratch::default(),
             cdf_scratch: CdfScratch::default(),
+            frame_scratch: FrameCodingScratch::default(),
             scale,
             pulled_steps: 0,
+            bitstream_version,
+            parameters,
         })
     }
 
     pub fn bitstream_version(&self) -> u8 {
-        QUANTIZED_LM_BITSTREAM_VERSION
+        self.bitstream_version
     }
 
     pub fn lm_window_frame_length(&self) -> usize {
@@ -187,27 +242,27 @@ impl QuantizedLmChunkDecoder {
                 self.lm_window_frame_length
             )));
         }
-        let logits = self
-            .lm
-            .forward_step_borrowed(&mut self.state, &self.input_symbols)?;
-        let pdf = probability_columns_from_flat_logits(
-            logits,
+        if symbols.len() != self.meta.num_codebooks {
+            return Err(anyhow::anyhow!(format!(
+                "a frame has {} symbols, not {}",
+                self.meta.num_codebooks,
+                symbols.len(),
+            )));
+        }
+        decode_frame_step(
+            &mut self.lm,
+            &mut self.state,
+            &self.input_symbols,
             self.meta.lm_cardinality(),
-            self.meta.num_codebooks,
-            1,
             ProbabilityParameters {
                 tau: 1.0,
-                logit_step: self.meta.lm_entropy_logit_step(),
-                fp_scale: DEFAULT_FP_SCALE,
+                logit_step: self.parameters.logit_step,
+                fp_scale: self.parameters.fp_scale,
             },
+            self.parameters.min_range,
+            &mut self.decoder,
+            &mut self.frame_scratch,
             &mut self.probability_scratch,
-        )?;
-        self.decoder.pull_valid_pdf_symbols_into_with_scratch(
-            pdf,
-            self.meta.lm_cardinality(),
-            self.meta.num_codebooks,
-            DEFAULT_FP_SCALE,
-            DEFAULT_MIN_RANGE,
             &mut self.cdf_scratch,
             symbols,
         )?;

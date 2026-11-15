@@ -5,6 +5,11 @@ use crate::metadata::FrameBundleMetadata;
 
 const MAGIC: &[u8; 8] = b"ELMQ0001";
 const HEADER_U32S: usize = 7;
+/// Magic of the LM extension file that `acv=5` adds beside the q8 weights.
+pub const EXTENSION_MAGIC: &[u8; 8] = b"ELMX0001";
+/// An attention weight with a residual is `16 * q8 + residual`, in units of
+/// one sixteenth of the row's q8 scale.
+pub const RESIDUAL_SHIFT: u32 = 4;
 const LAYER_NORM_EPS: f64 = 1.0e-5;
 
 #[derive(Clone, Debug)]
@@ -24,6 +29,28 @@ pub struct QuantizedLmWeights {
     embeddings: Vec<Vec<f32>>,
     output_weights: Vec<QuantizedLinear>,
     output_biases: Vec<Vec<f32>>,
+    /// Present once an extension file has been applied.
+    extension: Option<ExtensionWeights>,
+}
+
+/// What an `ELMX0001` extension adds to the q8 model, besides the residual
+/// planes it attaches to the attention matrices.
+#[derive(Clone, Debug)]
+struct ExtensionWeights {
+    base_sha256: [u8; 32],
+    same_frame: Option<SameFrameWeights>,
+}
+
+/// Conditions codebook `k` on the symbols already coded for codebooks `< k`
+/// of the same frame: `term_k = outputs[k - 1] * quantize(sum_j inputs[j][c_j])`.
+#[derive(Clone, Debug)]
+struct SameFrameWeights {
+    dim: usize,
+    /// `inputs[j]` is `[cardinality, dim]` for codebook `j`.
+    inputs: Vec<Vec<i16>>,
+    /// `outputs[k - 1]` is the `[cardinality, dim]` matrix of codebook `k`.
+    outputs: Vec<QuantizedLinear>,
+    zero_bias: Vec<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -48,10 +75,24 @@ struct QuantizedLinear {
     cols: usize,
     scales: Vec<f32>,
     weights: Vec<i8>,
+    /// Extra low-order weight bits from an extension file.
+    residual: Option<ResidualPlane>,
     #[cfg(target_arch = "aarch64")]
     row_sums: Vec<i32>,
     #[cfg(target_arch = "aarch64")]
     use_dotprod: bool,
+}
+
+/// The low-order part of a higher-precision weight matrix. Row `r` computes
+/// `(16 * dot(q8[r], x) + dot(residual[r], x)) * scales[r]`, both dot products
+/// as exact integers.
+#[derive(Clone, Debug)]
+struct ResidualPlane {
+    weights: Vec<i8>,
+    /// The q8 row scale divided by 16.
+    scales: Vec<f32>,
+    #[cfg(target_arch = "aarch64")]
+    row_sums: Vec<i32>,
 }
 
 #[derive(Clone, Debug)]
@@ -72,6 +113,14 @@ pub struct QuantizedLm {
     weights: QuantizedLmWeights,
     scratch: QuantizedLmScratch,
     paired_scratch: Option<Box<QuantizedLmScratch>>,
+    same_frame_scratch: SameFrameScratch,
+}
+
+#[derive(Debug, Default)]
+struct SameFrameScratch {
+    sum: Vec<f32>,
+    quantized_input: QuantizedInputScratch,
+    term: Vec<f32>,
 }
 
 #[derive(Debug, Default)]
@@ -185,7 +234,109 @@ impl QuantizedLmWeights {
             embeddings,
             output_weights,
             output_biases,
+            extension: None,
         })
+    }
+
+    /// Parses q8 weights and applies the `ELMX0001` extension built for them.
+    ///
+    /// The extension refines the attention matrices and may add the
+    /// same-frame term. It names the q8 file it was built for; any other base
+    /// file is refused, because the residuals would refine the wrong weights.
+    pub fn from_bytes_with_extension(base: &[u8], extension: &[u8]) -> Result<Self> {
+        let mut weights = Self::from_bytes(base)?;
+        let mut reader = WeightReader {
+            bytes: extension,
+            pos: 0,
+        };
+        if reader.read_bytes(EXTENSION_MAGIC.len())? != EXTENSION_MAGIC {
+            bail!("invalid LM extension file magic");
+        }
+        let dim = reader.read_u32()? as usize;
+        let layers = reader.read_u32()? as usize;
+        let codebooks = reader.read_u32()? as usize;
+        let cardinality = reader.read_u32()? as usize;
+        let same_frame_dim = reader.read_u32()? as usize;
+        if dim != weights.dim
+            || layers != weights.layers
+            || codebooks != weights.codebooks
+            || cardinality != weights.cardinality
+        {
+            bail!(
+                "LM extension shape (dim {dim}, layers {layers}, codebooks {codebooks}, \
+                 cardinality {cardinality}) does not match the q8 weights",
+            );
+        }
+        let base_crc32 = reader.read_u32()?;
+        if crc32fast::hash(base) != base_crc32 {
+            bail!("LM extension was built for a different q8 weight file");
+        }
+        let base_sha256: [u8; 32] = reader.read_bytes(32)?.try_into().expect("slice length");
+
+        for layer in &mut weights.layer_weights {
+            reader.read_residual_plane(&mut layer.in_proj_weight)?;
+            reader.read_residual_plane(&mut layer.out_proj_weight)?;
+        }
+
+        let same_frame = if same_frame_dim == 0 {
+            None
+        } else {
+            let table_len = cardinality
+                .checked_mul(same_frame_dim)
+                .ok_or_else(|| anyhow::anyhow!("LM extension same-frame table overflow"))?;
+            let conditioned = codebooks.saturating_sub(1);
+            let mut inputs = Vec::with_capacity(conditioned);
+            for _ in 0..conditioned {
+                inputs.push(reader.read_i16_vec(table_len)?);
+            }
+            let mut outputs = Vec::with_capacity(conditioned);
+            for _ in 0..conditioned {
+                outputs.push(reader.read_quantized_linear(cardinality, same_frame_dim)?);
+            }
+            Some(SameFrameWeights {
+                dim: same_frame_dim,
+                inputs,
+                outputs,
+                zero_bias: vec![0.0; cardinality],
+            })
+        };
+        if reader.remaining() != 0 {
+            bail!(
+                "LM extension file has {} trailing bytes",
+                reader.remaining()
+            );
+        }
+        weights.extension = Some(ExtensionWeights {
+            base_sha256,
+            same_frame,
+        });
+        Ok(weights)
+    }
+
+    /// Whether an extension file has been applied to these weights.
+    pub fn has_extension(&self) -> bool {
+        self.extension.is_some()
+    }
+
+    /// SHA-256 of the q8 file the applied extension was built for.
+    pub fn extension_base_sha256(&self) -> Option<&[u8; 32]> {
+        self.extension
+            .as_ref()
+            .map(|extension| &extension.base_sha256)
+    }
+
+    /// Whether each codebook is conditioned on the lower codebooks of the
+    /// same frame. The entropy coder must then code a frame one codebook at a
+    /// time, adding [`QuantizedLm::same_frame_term`] to each logit column.
+    pub fn has_same_frame_term(&self) -> bool {
+        self.same_frame()
+            .is_some_and(|same_frame| !same_frame.outputs.is_empty())
+    }
+
+    fn same_frame(&self) -> Option<&SameFrameWeights> {
+        self.extension
+            .as_ref()
+            .and_then(|extension| extension.same_frame.as_ref())
     }
 
     pub fn validate_for_codebooks(&self, codebooks: usize) -> Result<()> {
@@ -284,6 +435,28 @@ impl QuantizedLmWeights {
                 bail!("derived LM codebook {codebook} weights differ from the primary prefix");
             }
         }
+        match (self.same_frame(), derived.same_frame()) {
+            (None, None) => {}
+            (Some(primary), Some(derived_term)) => {
+                let shared = derived.codebooks.saturating_sub(1);
+                if primary.dim != derived_term.dim
+                    || derived_term.inputs.len() != shared
+                    || derived_term.outputs.len() != shared
+                    || primary.inputs.len() < shared
+                    || primary.inputs[..shared] != derived_term.inputs[..]
+                    || !primary.outputs[..shared]
+                        .iter()
+                        .zip(&derived_term.outputs)
+                        .all(|(left, right)| quantized_linear_bits_equal(left, right))
+                {
+                    bail!("derived LM same-frame term differs from the primary prefix");
+                }
+            }
+            _ => bail!("only one of the paired LMs has a same-frame term"),
+        }
+        if self.has_extension() != derived.has_extension() {
+            bail!("only one of the paired LMs has an extension applied");
+        }
         Ok(())
     }
 }
@@ -301,6 +474,11 @@ fn quantized_linear_bits_equal(left: &QuantizedLinear, right: &QuantizedLinear) 
         && left.cols == right.cols
         && left.weights == right.weights
         && f32_bits_equal(&left.scales, &right.scales)
+        && match (&left.residual, &right.residual) {
+            (None, None) => true,
+            (Some(left), Some(right)) => left.weights == right.weights,
+            _ => false,
+        }
 }
 
 fn transformer_layer_bits_equal(
@@ -327,7 +505,74 @@ impl QuantizedLm {
             weights,
             scratch: QuantizedLmScratch::default(),
             paired_scratch: None,
+            same_frame_scratch: SameFrameScratch::default(),
         }
+    }
+
+    pub fn weights(&self) -> &QuantizedLmWeights {
+        &self.weights
+    }
+
+    /// See [`QuantizedLmWeights::has_same_frame_term`].
+    pub fn has_same_frame_term(&self) -> bool {
+        self.weights.has_same_frame_term()
+    }
+
+    /// Returns the values to add to the logits of `codebook` (1 or higher),
+    /// given the symbols of every lower codebook in the same frame.
+    ///
+    /// The result depends on nothing else: not on the LM state, and not on
+    /// how many codebooks the stream carries. It follows the same exact path
+    /// as an LM layer: integer table rows summed in order, quantized to
+    /// `i16`, and multiplied by an `i8` matrix with integer accumulation.
+    pub fn same_frame_term(&mut self, codebook: usize, lower_symbols: &[usize]) -> Result<&[f32]> {
+        let Some(same_frame) = self
+            .weights
+            .extension
+            .as_ref()
+            .and_then(|extension| extension.same_frame.as_ref())
+        else {
+            bail!("these LM weights have no same-frame term");
+        };
+        if codebook == 0 || codebook > same_frame.outputs.len() {
+            bail!(
+                "same-frame term is defined for codebooks 1..={}, got {codebook}",
+                same_frame.outputs.len(),
+            );
+        }
+        if lower_symbols.len() != codebook {
+            bail!(
+                "same-frame term for codebook {codebook} needs {codebook} lower symbols, got {}",
+                lower_symbols.len(),
+            );
+        }
+        let dim = same_frame.dim;
+        let scratch = &mut self.same_frame_scratch;
+        scratch.sum.clear();
+        scratch.sum.resize(dim, 0.0);
+        for (table, symbol) in same_frame.inputs.iter().zip(lower_symbols.iter().copied()) {
+            if symbol >= self.weights.cardinality {
+                bail!(
+                    "same-frame symbol {symbol} exceeds cardinality {}",
+                    self.weights.cardinality,
+                );
+            }
+            let row = &table[symbol * dim..(symbol + 1) * dim];
+            for (sum, value) in scratch.sum.iter_mut().zip(row) {
+                *sum += *value as f32;
+            }
+        }
+        let input_scale = scratch.quantized_input.quantize(&scratch.sum);
+        quantized_linear_part_with_input(
+            &mut scratch.quantized_input,
+            input_scale,
+            &same_frame.outputs[codebook - 1],
+            &same_frame.zero_bias,
+            0,
+            self.weights.cardinality,
+            &mut scratch.term,
+        );
+        Ok(&scratch.term)
     }
 
     pub fn initial_state(&self) -> QuantizedLmState {
@@ -1047,7 +1292,7 @@ fn quantized_linear_part_pair_with_input(
     primary_out.resize(out_dim, 0.0);
     derived_out.resize(out_dim, 0.0);
 
-    if !paired_matrix_fusion_enabled() {
+    if !paired_matrix_fusion_enabled() || weight.residual.is_some() {
         quantized_linear_part_with_input(
             primary_input_q,
             primary_scale,
@@ -1145,6 +1390,19 @@ fn quantized_linear_part_with_input(
     debug_assert_eq!(input_q.values.len(), weight.cols);
     out.resize(out_dim, 0.0);
 
+    if let Some(residual) = &weight.residual {
+        residual_linear_part_with_input(
+            input_q,
+            input_scale,
+            weight,
+            residual,
+            bias,
+            row_offset,
+            out,
+        );
+        return;
+    }
+
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         // SAFETY: the helper checks complete eight-row tiles and complete
@@ -1181,6 +1439,137 @@ fn quantized_linear_part_with_input(
         let source_row = row_offset + row;
         let acc = dot_i8_i16(weight.row(source_row), &input_q.values);
         *output = bias[source_row] + (acc as f32) * input_scale * weight.scales[source_row];
+    }
+}
+
+/// A linear layer whose weights carry a residual plane.
+///
+/// Each row's two integer dot products are combined before the single
+/// conversion to `f32`, so the result is the exact product with the
+/// higher-precision integer weights, on every target.
+fn residual_linear_part_with_input(
+    input_q: &mut QuantizedInputScratch,
+    input_scale: f32,
+    weight: &QuantizedLinear,
+    residual: &ResidualPlane,
+    bias: &[f32],
+    row_offset: usize,
+    out: &mut [f32],
+) {
+    let mut coarse = [0_i64; 8];
+    let mut fine = [0_i64; 8];
+    let mut row = 0_usize;
+    while row < out.len() {
+        let count = (out.len() - row).min(8);
+        let source_row = row_offset + row;
+        accumulate_rows(
+            input_q,
+            &weight.weights,
+            #[cfg(target_arch = "aarch64")]
+            &weight.row_sums,
+            #[cfg(target_arch = "aarch64")]
+            weight.use_dotprod,
+            weight.cols,
+            source_row,
+            &mut coarse[..count],
+        );
+        accumulate_rows(
+            input_q,
+            &residual.weights,
+            #[cfg(target_arch = "aarch64")]
+            &residual.row_sums,
+            #[cfg(target_arch = "aarch64")]
+            weight.use_dotprod,
+            weight.cols,
+            source_row,
+            &mut fine[..count],
+        );
+        for lane in 0..count {
+            let output_row = source_row + lane;
+            let accumulator = (coarse[lane] << RESIDUAL_SHIFT) + fine[lane];
+            out[row + lane] =
+                bias[output_row] + (accumulator as f32) * input_scale * residual.scales[output_row];
+        }
+        row += count;
+    }
+}
+
+/// Exact integer dot products of up to eight consecutive rows of an `i8`
+/// plane with the quantized input.
+fn accumulate_rows(
+    input_q: &mut QuantizedInputScratch,
+    weights: &[i8],
+    #[cfg(target_arch = "aarch64")] row_sums: &[i32],
+    #[cfg(target_arch = "aarch64")] use_dotprod: bool,
+    cols: usize,
+    first_row: usize,
+    out: &mut [i64],
+) {
+    debug_assert!(out.len() <= 8);
+    debug_assert!((first_row + out.len()) * cols <= weights.len());
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        // SAFETY: the eight-row helper is only called for a complete tile
+        // inside the plane; both helpers check vector bounds before each
+        // unaligned load.
+        unsafe {
+            if out.len() == 8 {
+                out.copy_from_slice(&dot_i8_i16_8_rows_wasm_simd128(
+                    weights,
+                    first_row,
+                    cols,
+                    &input_q.values,
+                ));
+            } else {
+                for (lane, accumulator) in out.iter_mut().enumerate() {
+                    let start = (first_row + lane) * cols;
+                    *accumulator =
+                        dot_i8_i16_wasm_simd128(&weights[start..start + cols], &input_q.values);
+                }
+            }
+        }
+        return;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: the eight-row helpers are only called for a complete tile
+        // inside the plane; all helpers check vector bounds before each
+        // unaligned load.
+        unsafe {
+            if out.len() == 8 {
+                let accumulators = if use_dotprod {
+                    input_q.prepare_dotprod();
+                    dot_i8_i16_8_rows_dotprod_packed_aarch64(
+                        weights,
+                        row_sums,
+                        first_row,
+                        cols,
+                        &input_q.dotprod_low,
+                        &input_q.dotprod_high,
+                    )
+                } else {
+                    dot_i8_i16_8_rows_aarch64(weights, first_row, cols, &input_q.values)
+                };
+                out.copy_from_slice(&accumulators);
+            } else {
+                for (lane, accumulator) in out.iter_mut().enumerate() {
+                    let start = (first_row + lane) * cols;
+                    *accumulator =
+                        dot_i8_i16_aarch64(&weights[start..start + cols], &input_q.values);
+                }
+            }
+        }
+    }
+
+    #[cfg(all(
+        not(target_arch = "aarch64"),
+        not(all(target_arch = "wasm32", target_feature = "simd128"))
+    ))]
+    for (lane, accumulator) in out.iter_mut().enumerate() {
+        let start = (first_row + lane) * cols;
+        *accumulator = dot_i8_i16_scalar(&weights[start..start + cols], &input_q.values);
     }
 }
 
@@ -2420,11 +2809,42 @@ impl<'a> WeightReader<'a> {
             cols,
             scales,
             weights,
+            residual: None,
             #[cfg(target_arch = "aarch64")]
             row_sums,
             #[cfg(target_arch = "aarch64")]
             use_dotprod: aarch64_dotprod_enabled(),
         })
+    }
+
+    fn read_i16_vec(&mut self, len: usize) -> Result<Vec<i16>> {
+        let bytes = self.read_bytes(len * 2)?;
+        Ok(bytes
+            .chunks_exact(2)
+            .map(|chunk| i16::from_le_bytes(chunk.try_into().expect("slice length")))
+            .collect())
+    }
+
+    /// Reads the residual plane of `linear` and attaches it.
+    fn read_residual_plane(&mut self, linear: &mut QuantizedLinear) -> Result<()> {
+        let bytes = self.read_bytes(linear.rows * linear.cols)?;
+        let weights: Vec<i8> = bytes.iter().map(|value| *value as i8).collect();
+        if weights.contains(&i8::MIN) {
+            bail!("LM extension residual weights must lie in -127..=127");
+        }
+        #[cfg(target_arch = "aarch64")]
+        let row_sums = weights
+            .chunks_exact(linear.cols)
+            .map(|row| row.iter().map(|value| *value as i32).sum())
+            .collect();
+        let step = 1.0 / (1_u32 << RESIDUAL_SHIFT) as f32;
+        linear.residual = Some(ResidualPlane {
+            weights,
+            scales: linear.scales.iter().map(|scale| scale * step).collect(),
+            #[cfg(target_arch = "aarch64")]
+            row_sums,
+        });
+        Ok(())
     }
 
     fn remaining(&self) -> usize {
@@ -2441,6 +2861,267 @@ fn aarch64_dotprod_enabled() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DIST_BUNDLES: &str = "dist/wasm-fixed-bundles/bundles";
+
+    /// The q8 file and extension of a committed bundle, or `None` when the
+    /// bundle has no extension on disk.
+    fn dist_lm_files(profile: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(DIST_BUNDLES)
+            .join(format!("encodec_48khz_{profile}_1333ms"));
+        let base = std::fs::read(dir.join("lm_weights_q8.bin")).ok()?;
+        let extension = std::fs::read(dir.join("lm_extension_acv5.bin")).ok()?;
+        Some((base, extension))
+    }
+
+    fn test_values(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
+
+    /// A linear layer with a residual plane must equal one product with the
+    /// wide integer weights `16 * q8 + residual`, for full eight-row tiles,
+    /// row tails, column tails and extreme values alike.
+    #[test]
+    fn residual_plane_equals_one_product_with_the_wide_integer_weights() -> Result<()> {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        for (rows, cols) in [(1, 1), (8, 8), (13, 25), (19, 200), (24, 801)] {
+            let mut bytes = Vec::new();
+            let scales: Vec<f32> = (0..rows)
+                .map(|row| 0.0007 + row as f32 * 0.000_031)
+                .collect();
+            for scale in &scales {
+                bytes.extend_from_slice(&scale.to_le_bytes());
+            }
+            let coarse: Vec<i8> = (0..rows * cols)
+                .map(|index| match index % 97 {
+                    0 => 127,
+                    1 => -127,
+                    _ => ((test_values(&mut seed) % 255) as i16 - 127) as i8,
+                })
+                .collect();
+            bytes.extend(coarse.iter().map(|value| *value as u8));
+            let fine: Vec<i8> = (0..rows * cols)
+                .map(|index| match index % 89 {
+                    0 => 127,
+                    1 => -127,
+                    _ => (test_values(&mut seed) % 17) as i8 - 8,
+                })
+                .collect();
+            bytes.extend(fine.iter().map(|value| *value as u8));
+            let mut reader = WeightReader {
+                bytes: &bytes,
+                pos: 0,
+            };
+            let mut linear = reader.read_quantized_linear(rows, cols)?;
+            reader.read_residual_plane(&mut linear)?;
+            assert_eq!(reader.remaining(), 0);
+
+            let input: Vec<f32> = (0..cols)
+                .map(|index| match index % 53 {
+                    0 => 4.0,
+                    1 => -4.0,
+                    _ => (test_values(&mut seed) >> 40) as f32 / (1_u64 << 24) as f32 * 8.0 - 4.0,
+                })
+                .collect();
+            let bias: Vec<f32> = (0..rows).map(|row| row as f32 * 0.125 - 1.0).collect();
+            let mut input_q = QuantizedInputScratch::default();
+            let input_scale = input_q.quantize(&input);
+
+            // Whole matrix, then a part that starts mid-tile.
+            for (row_offset, out_dim) in [(0, rows), (rows / 3, rows - rows / 3)] {
+                let mut actual = Vec::new();
+                quantized_linear_part_with_input(
+                    &mut input_q,
+                    input_scale,
+                    &linear,
+                    &bias,
+                    row_offset,
+                    out_dim,
+                    &mut actual,
+                );
+                for (row, value) in actual.iter().enumerate() {
+                    let source_row = row_offset + row;
+                    let accumulator: i64 = (0..cols)
+                        .map(|col| {
+                            let at = source_row * cols + col;
+                            let weight = 16 * coarse[at] as i64 + fine[at] as i64;
+                            weight * input_q.values[col] as i64
+                        })
+                        .sum();
+                    let expected = bias[source_row]
+                        + (accumulator as f32) * input_scale * (scales[source_row] / 16.0);
+                    assert_eq!(
+                        value.to_bits(),
+                        expected.to_bits(),
+                        "{rows}x{cols} row {source_row}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn extension_is_refused_for_any_file_it_was_not_built_for() -> Result<()> {
+        let (Some((base, extension)), Some((small_base, small_extension))) =
+            (dist_lm_files("12kbps"), dist_lm_files("6kbps"))
+        else {
+            eprintln!("skipping LM extension test; the dist bundles have no extension");
+            return Ok(());
+        };
+        let weights = QuantizedLmWeights::from_bytes_with_extension(&base, &extension)?;
+        assert!(weights.has_extension());
+        assert!(weights.has_same_frame_term());
+        assert!(!QuantizedLmWeights::from_bytes(&base)?.has_extension());
+
+        let rejection = |base: &[u8], extension: &[u8]| {
+            QuantizedLmWeights::from_bytes_with_extension(base, extension)
+                .unwrap_err()
+                .to_string()
+        };
+        // One changed weight in the q8 file.
+        let mut other_base = base.clone();
+        let last = other_base.len() - 1;
+        other_base[last] = if other_base[last] == 1 { 2 } else { 1 };
+        assert!(rejection(&other_base, &extension).contains("different q8 weight file"));
+        // Another profile's extension.
+        assert!(rejection(&base, &small_extension).contains("does not match the q8 weights"));
+        assert!(rejection(&small_base, &extension).contains("does not match the q8 weights"));
+        // Wrong length or type.
+        let mut long = extension.clone();
+        long.push(0);
+        assert!(rejection(&base, &long).contains("trailing bytes"));
+        assert!(QuantizedLmWeights::from_bytes_with_extension(
+            &base,
+            &extension[..extension.len() - 1]
+        )
+        .is_err());
+        assert!(rejection(&base, &base).contains("magic"));
+        Ok(())
+    }
+
+    /// A lower profile's extended model is an exact prefix of a higher one's:
+    /// the paired encoder relies on it, and so does anyone who derives a
+    /// 6 kbps stream from 12 kbps codes.
+    #[test]
+    fn extended_models_are_prefix_compatible_and_share_the_same_frame_term() -> Result<()> {
+        let profiles = ["24kbps", "12kbps", "12kbps_7cb", "6kbps", "3kbps"];
+        let mut models = Vec::new();
+        for profile in profiles {
+            let Some((base, extension)) = dist_lm_files(profile) else {
+                eprintln!("skipping LM extension test; {profile} has no extension");
+                return Ok(());
+            };
+            models.push(QuantizedLmWeights::from_bytes_with_extension(
+                &base, &extension,
+            )?);
+        }
+        for pair in models.windows(2) {
+            pair[0].validate_prefix_compatible(&pair[1])?;
+        }
+        // An extended model never pairs with a plain q8 one.
+        let (plain, _) = dist_lm_files("6kbps").expect("checked above");
+        assert!(models[1]
+            .validate_prefix_compatible(&QuantizedLmWeights::from_bytes(&plain)?)
+            .is_err());
+
+        let symbols: Vec<usize> = (0..15).map(|index| (index * 173 + 29) % 1024).collect();
+        let mut full = QuantizedLm::new(models[0].clone());
+        let mut state = full.initial_state();
+        for (model, codebooks) in models[1..].iter().zip([8, 7, 4, 2]) {
+            let mut lower = QuantizedLm::new(model.clone());
+            for codebook in 1..codebooks {
+                let expected: Vec<u32> = full
+                    .same_frame_term(codebook, &symbols[..codebook])?
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect();
+                let actual: Vec<u32> = lower
+                    .same_frame_term(codebook, &symbols[..codebook])?
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect();
+                assert_eq!(actual, expected, "codebook {codebook} of {codebooks}");
+                assert!(expected.iter().any(|bits| *bits != 0));
+            }
+            assert!(lower
+                .same_frame_term(codebooks, &symbols[..codebooks])
+                .is_err());
+            assert!(lower.same_frame_term(0, &[]).is_err());
+            assert!(lower.same_frame_term(1, &[1024]).is_err());
+        }
+
+        // The term ignores the LM state.
+        let before: Vec<u32> = full
+            .same_frame_term(5, &symbols[..5])?
+            .iter()
+            .map(|value| value.to_bits())
+            .collect();
+        let input: Vec<usize> = (0..16).map(|index| (index * 31 + 7) % 1025).collect();
+        full.forward_step(&mut state, &input)?;
+        full.forward_step(&mut state, &input)?;
+        let after: Vec<u32> = full
+            .same_frame_term(5, &symbols[..5])?
+            .iter()
+            .map(|value| value.to_bits())
+            .collect();
+        assert_eq!(before, after);
+        Ok(())
+    }
+
+    /// The extension changes the trunk, so the paired step must still equal
+    /// two independent models bit for bit.
+    #[test]
+    fn extended_paired_steps_match_independent_models_bit_for_bit() -> Result<()> {
+        let (Some((base, extension)), Some((small_base, small_extension))) =
+            (dist_lm_files("12kbps"), dist_lm_files("6kbps"))
+        else {
+            eprintln!("skipping LM extension test; the dist bundles have no extension");
+            return Ok(());
+        };
+        let full_weights = QuantizedLmWeights::from_bytes_with_extension(&base, &extension)?;
+        let derived_weights =
+            QuantizedLmWeights::from_bytes_with_extension(&small_base, &small_extension)?;
+        let mut plain = QuantizedLm::new(QuantizedLmWeights::from_bytes(&base)?);
+        let mut plain_state = plain.initial_state();
+        let mut independent_full = QuantizedLm::new(full_weights.clone());
+        let mut independent_derived = QuantizedLm::new(derived_weights);
+        let mut paired = QuantizedLm::new(full_weights);
+        let mut independent_full_state = independent_full.initial_state();
+        let mut independent_derived_state = independent_derived.initial_state();
+        let mut paired_full_state = paired.initial_state();
+        let mut paired_derived_state = paired.initial_state();
+        let mut differs_from_q8 = false;
+        for step in 0..12 {
+            let primary_symbols = (0..8)
+                .map(|codebook| (step * 17 + codebook * 31 + 1) % 1025)
+                .collect::<Vec<_>>();
+            let derived_symbols = primary_symbols[..4].to_vec();
+            let expected_full =
+                independent_full.forward_step(&mut independent_full_state, &primary_symbols)?;
+            let expected_derived = independent_derived
+                .forward_step(&mut independent_derived_state, &derived_symbols)?;
+            differs_from_q8 |=
+                plain.forward_step(&mut plain_state, &primary_symbols)? != expected_full;
+            let (actual_full, actual_derived) = paired.forward_step_pair_borrowed(
+                &mut paired_full_state,
+                &primary_symbols,
+                &mut paired_derived_state,
+                &derived_symbols,
+            )?;
+            assert_eq!(actual_full, expected_full, "primary differs at step {step}");
+            assert_eq!(
+                actual_derived, expected_derived,
+                "derived differs at step {step}"
+            );
+        }
+        assert!(differs_from_q8, "the extension did not change the logits");
+        Ok(())
+    }
 
     #[test]
     fn paired_full_and_prefix_steps_match_independent_models_bit_for_bit() -> Result<()> {

@@ -9,8 +9,75 @@ use crate::metadata::FrameBundleMetadata;
 
 pub const DEFAULT_FP_SCALE: i64 = 1 << 13;
 pub const DEFAULT_MIN_RANGE: i64 = 2;
+/// The original q8 entropy rules: the bundle's coarse logit grid (2.1 for the
+/// shipped bundles) and a 2^13 probability scale.
 pub const QUANTIZED_LM_BITSTREAM_VERSION: u8 = 2;
+/// The same arithmetic coder and codes with sharper probabilities. Logits
+/// snap to 1/64 and probabilities are counted at 2^16, and the q8 LM runs
+/// with the bundle's extension file applied (`lm_extension_weight_model`):
+/// finer attention weights, plus a term that conditions each codebook on the
+/// lower codebooks of the same frame. Payloads are about 6% smaller for the
+/// same codes. The number skips 3 and 4, which the Wavey Python coder and the
+/// layered-ECDC design note already use for other formats.
+pub const FINE_GRID_LM_BITSTREAM_VERSION: u8 = 5;
+pub const FINE_GRID_LOGIT_STEP: f64 = 1.0 / 64.0;
+pub const FINE_GRID_FP_SCALE: i64 = 1 << 16;
+/// The version an encoder writes unless the caller selects another one.
+/// Decoders accept every supported version regardless of this value.
+pub const DEFAULT_WRITE_BITSTREAM_VERSION: u8 = QUANTIZED_LM_BITSTREAM_VERSION;
 pub const ARITHMETIC_TOTAL_RANGE_BITS: u32 = 24;
+
+/// The probability and CDF rules that turn LM logits into arithmetic-coder
+/// ranges. The `acv` field of an ECDC header selects them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EntropyParameters {
+    pub logit_step: f64,
+    pub fp_scale: i64,
+    pub min_range: i64,
+}
+
+pub fn is_supported_bitstream_version(bitstream_version: u8) -> bool {
+    matches!(
+        bitstream_version,
+        QUANTIZED_LM_BITSTREAM_VERSION | FINE_GRID_LM_BITSTREAM_VERSION
+    )
+}
+
+pub fn ensure_supported_bitstream_version(bitstream_version: u8) -> Result<()> {
+    if !is_supported_bitstream_version(bitstream_version) {
+        bail!(
+            "unsupported ECDC bitstream version {}; supported versions are acv={} and acv={}",
+            bitstream_version,
+            QUANTIZED_LM_BITSTREAM_VERSION,
+            FINE_GRID_LM_BITSTREAM_VERSION,
+        );
+    }
+    Ok(())
+}
+
+/// Returns the entropy rules for one bitstream version.
+///
+/// Only `acv=2` reads its logit step from the bundle. The fine-grid rules are
+/// fixed by the version itself, so a payload stays decodable whatever a
+/// bundle's `lm_entropy_logit_step` says.
+pub fn entropy_parameters(
+    bundle: &FrameBundleMetadata,
+    bitstream_version: u8,
+) -> Result<EntropyParameters> {
+    ensure_supported_bitstream_version(bitstream_version)?;
+    if bitstream_version == FINE_GRID_LM_BITSTREAM_VERSION {
+        return Ok(EntropyParameters {
+            logit_step: FINE_GRID_LOGIT_STEP,
+            fp_scale: FINE_GRID_FP_SCALE,
+            min_range: DEFAULT_MIN_RANGE,
+        });
+    }
+    Ok(EntropyParameters {
+        logit_step: bundle.lm_entropy_logit_step(),
+        fp_scale: DEFAULT_FP_SCALE,
+        min_range: DEFAULT_MIN_RANGE,
+    })
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct SourceAudioMetadata {
@@ -52,6 +119,8 @@ pub struct EcdcMetadata {
 }
 
 impl EcdcMetadata {
+    /// Builds `acv=2` metadata. Use
+    /// [`EcdcMetadata::from_bundle_with_bitstream_version`] for another version.
     pub fn from_bundle(
         bundle: &FrameBundleMetadata,
         audio_length: usize,
@@ -71,6 +140,21 @@ impl EcdcMetadata {
             lm_frame_length: None,
             extra: BTreeMap::new(),
         }
+    }
+
+    pub fn from_bundle_with_bitstream_version(
+        bundle: &FrameBundleMetadata,
+        audio_length: usize,
+        source: Option<&SourceAudioMetadata>,
+        lm_hash: Option<String>,
+        bitstream_version: u8,
+    ) -> Result<Self> {
+        let parameters = entropy_parameters(bundle, bitstream_version)?;
+        let mut metadata = Self::from_bundle(bundle, audio_length, source, lm_hash);
+        metadata.bitstream_version = bitstream_version;
+        metadata.fp_scale = parameters.fp_scale;
+        metadata.min_range = parameters.min_range;
+        Ok(metadata)
     }
 }
 
@@ -92,28 +176,24 @@ pub fn validate_metadata(
             bundle_meta.num_codebooks
         );
     }
-    if metadata.bitstream_version != QUANTIZED_LM_BITSTREAM_VERSION {
-        bail!(
-            "unsupported ECDC bitstream version {}; only q8 acv={} is supported",
-            metadata.bitstream_version,
-            QUANTIZED_LM_BITSTREAM_VERSION
-        );
-    }
+    let parameters = entropy_parameters(bundle_meta, metadata.bitstream_version)?;
     if !metadata.use_lm {
         bail!("q8 ECDC payload unexpectedly advertises lm=false");
     }
-    if metadata.fp_scale != DEFAULT_FP_SCALE {
+    if metadata.fp_scale != parameters.fp_scale {
         bail!(
-            "unsupported ECDC probability scale {}; expected {}",
+            "unsupported ECDC probability scale {} for acv={}; expected {}",
             metadata.fp_scale,
-            DEFAULT_FP_SCALE,
+            metadata.bitstream_version,
+            parameters.fp_scale,
         );
     }
-    if metadata.min_range != DEFAULT_MIN_RANGE {
+    if metadata.min_range != parameters.min_range {
         bail!(
-            "unsupported ECDC minimum range {}; expected {}",
+            "unsupported ECDC minimum range {} for acv={}; expected {}",
             metadata.min_range,
-            DEFAULT_MIN_RANGE,
+            metadata.bitstream_version,
+            parameters.min_range,
         );
     }
     if metadata.lm_tau != Some(1.0) {
@@ -384,6 +464,7 @@ mod tests {
             encode_model: "encode_frame.onnx".into(),
             decode_model: "decode_frame.onnx".into(),
             lm_quant_weight_model: Some("lm_weights_q8.bin".into()),
+            lm_extension_weight_model: None,
             lm_dim: Some(128),
             lm_num_layers: Some(1),
             lm_past_context: Some(0),
@@ -400,6 +481,82 @@ mod tests {
         let mut unsupported = lm.clone();
         unsupported.bitstream_version = 1;
         assert!(validate_metadata(&bundle, &unsupported).is_err());
+
+        // 3 and 4 belong to other Wavey formats and must not be read as q8.
+        for other in [0, 3, 4, 6] {
+            let mut unsupported = lm.clone();
+            unsupported.bitstream_version = other;
+            assert!(validate_metadata(&bundle, &unsupported).is_err());
+        }
+    }
+
+    #[test]
+    fn fine_grid_version_carries_its_own_entropy_rules() {
+        let mut bundle = fixed_1333ms_bundle();
+        let coarse = entropy_parameters(&bundle, QUANTIZED_LM_BITSTREAM_VERSION).unwrap();
+        assert_eq!(coarse.logit_step, 2.1_f32 as f64);
+        assert_eq!(coarse.fp_scale, 1 << 13);
+        assert_eq!(coarse.min_range, 2);
+
+        // The fine-grid rules do not depend on what the bundle declares.
+        bundle.lm_entropy_logit_step = Some(4.0);
+        let fine = entropy_parameters(&bundle, FINE_GRID_LM_BITSTREAM_VERSION).unwrap();
+        assert_eq!(fine.logit_step, 1.0 / 64.0);
+        assert_eq!(fine.fp_scale, 1 << 16);
+        assert_eq!(fine.min_range, 2);
+        assert!(entropy_parameters(&bundle, 3).is_err());
+
+        let metadata = EcdcMetadata::from_bundle_with_bitstream_version(
+            &bundle,
+            64_000,
+            None,
+            Some("hash".into()),
+            FINE_GRID_LM_BITSTREAM_VERSION,
+        )
+        .unwrap();
+        assert_eq!(metadata.bitstream_version, FINE_GRID_LM_BITSTREAM_VERSION);
+        assert_eq!(metadata.fp_scale, 1 << 16);
+        validate_metadata(&bundle, &metadata).unwrap();
+
+        // A header whose scale disagrees with its version is rejected.
+        let mut mixed = metadata.clone();
+        mixed.fp_scale = DEFAULT_FP_SCALE;
+        assert!(validate_metadata(&bundle, &mixed).is_err());
+        let mut mixed = EcdcMetadata::from_bundle(&bundle, 64_000, None, Some("hash".into()));
+        mixed.fp_scale = FINE_GRID_FP_SCALE;
+        assert!(validate_metadata(&bundle, &mixed).is_err());
+
+        let json = serde_json::to_string(&metadata).unwrap();
+        assert!(json.contains("\"acv\":5"));
+        assert!(json.contains("\"fp\":65536"));
+    }
+
+    fn fixed_1333ms_bundle() -> FrameBundleMetadata {
+        FrameBundleMetadata {
+            schema_version: 1,
+            model_name: "encodec_48khz".into(),
+            bandwidth_kbps: 12.0,
+            sample_rate: 48_000,
+            channels: 2,
+            segment_samples: 64_960,
+            segment_stride: 64_000,
+            normalize: true,
+            num_codebooks: 8,
+            frame_length: 203,
+            bits_per_codebook: Some(10),
+            codebook_cardinality: Some(1024),
+            encode_model: "encode_frame.onnx".into(),
+            decode_model: "decode_frame.onnx".into(),
+            lm_quant_weight_model: Some("lm_weights_q8.bin".into()),
+            lm_extension_weight_model: None,
+            lm_dim: Some(128),
+            lm_num_layers: Some(1),
+            lm_past_context: Some(0),
+            lm_logit_step: Some(1.0 / 64.0),
+            lm_entropy_logit_step: Some(2.1),
+            lm_cardinality: Some(1024),
+            opset_version: 17,
+        }
     }
 
     #[test]
@@ -427,6 +584,7 @@ mod tests {
             encode_model: "encode_frame.onnx".into(),
             decode_model: "decode_frame.onnx".into(),
             lm_quant_weight_model: Some("lm_weights_q8.bin".into()),
+            lm_extension_weight_model: None,
             lm_dim: Some(128),
             lm_num_layers: Some(1),
             lm_past_context: Some(0),
@@ -463,6 +621,7 @@ mod tests {
             encode_model: "encode_frame.onnx".into(),
             decode_model: "decode_frame.onnx".into(),
             lm_quant_weight_model: Some("lm_weights_q8.bin".into()),
+            lm_extension_weight_model: None,
             lm_dim: Some(128),
             lm_num_layers: Some(1),
             lm_past_context: Some(0),
@@ -495,6 +654,7 @@ mod tests {
             encode_model: "encode_frame.onnx".into(),
             decode_model: "decode_frame.onnx".into(),
             lm_quant_weight_model: Some("lm_weights_q8.bin".into()),
+            lm_extension_weight_model: None,
             lm_dim: Some(128),
             lm_num_layers: Some(1),
             lm_past_context: Some(0),

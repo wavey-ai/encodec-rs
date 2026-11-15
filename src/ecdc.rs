@@ -14,11 +14,16 @@ use crate::entropy::{
 };
 use crate::format::{
     ecdc_chunk_layout_for_chunk_count, ecdc_chunk_layout_from_ms, ecdc_lm_frame_length,
-    segment_frame_length, segment_starts, validate_metadata, EcdcChunkLayout,
+    ensure_supported_bitstream_version, entropy_parameters, segment_frame_length, segment_starts,
+    validate_metadata, EcdcChunkLayout,
 };
 pub use crate::format::{
-    EcdcMetadata, SourceAudioMetadata, ARITHMETIC_TOTAL_RANGE_BITS, DEFAULT_FP_SCALE,
-    DEFAULT_MIN_RANGE, QUANTIZED_LM_BITSTREAM_VERSION,
+    EcdcMetadata, EntropyParameters, SourceAudioMetadata, ARITHMETIC_TOTAL_RANGE_BITS,
+    DEFAULT_FP_SCALE, DEFAULT_MIN_RANGE, FINE_GRID_LM_BITSTREAM_VERSION,
+    QUANTIZED_LM_BITSTREAM_VERSION,
+};
+use crate::frame_coding::{
+    pull_conditioned_frame, push_conditioned_frame, FrameCodingScratch, SameFrameModel,
 };
 use crate::metadata::FrameBundleMetadata;
 
@@ -33,12 +38,55 @@ pub trait FrameCodec {
 pub trait LmCodec {
     fn metadata(&self) -> &FrameBundleMetadata;
 
+    /// The entropy version this runtime writes when it encodes.
     fn bitstream_version(&self) -> u8 {
         QUANTIZED_LM_BITSTREAM_VERSION
     }
 
+    /// Whether this runtime can decode a payload written as `bitstream_version`.
+    ///
+    /// Decoding follows the payload header, so a runtime that writes one
+    /// version can still read every version its LM weights serve.
+    fn supports_bitstream_version(&self, bitstream_version: u8) -> bool {
+        bitstream_version == self.bitstream_version()
+    }
+
     fn bitstream_lm_hash(&self) -> Option<&str> {
         None
+    }
+
+    /// Makes the entropy model of `bitstream_version` the one that
+    /// `forward_logits`, `same_frame_term` and `prepared_lm_hash` use.
+    ///
+    /// Encoders call this with the version they write and decoders with the
+    /// version in the payload header, before the first LM step of a chunk.
+    fn prepare_bitstream_version(&mut self, bitstream_version: u8) -> Result<()> {
+        if bitstream_version != self.bitstream_version() {
+            bail!(
+                "this LM runtime only provides acv={}, not acv={bitstream_version}",
+                self.bitstream_version(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Hash of the weights of the prepared entropy model.
+    fn prepared_lm_hash(&self) -> Option<&str> {
+        self.bitstream_lm_hash()
+    }
+
+    /// Whether the prepared entropy model conditions each codebook on the
+    /// lower codebooks of the same frame.
+    fn has_same_frame_term(&self) -> bool {
+        false
+    }
+
+    /// The values to add to the logits of `codebook`, given the symbols of
+    /// the lower codebooks of the frame. Only called when
+    /// [`LmCodec::has_same_frame_term`] is true.
+    fn same_frame_term(&mut self, codebook: usize, lower_symbols: &[usize]) -> Result<&[f32]> {
+        let _ = (codebook, lower_symbols);
+        bail!("this LM runtime has no same-frame term")
     }
 
     fn lm_window_frame_length(&self) -> usize {
@@ -96,12 +144,41 @@ pub(crate) trait PairedLmCodec {
 
     fn lm_window_frame_length(&self) -> usize;
 
+    /// See [`LmCodec::has_same_frame_term`]. The term is the same for both
+    /// trajectories, because it depends only on the lower symbols.
+    fn has_same_frame_term(&self) -> bool {
+        false
+    }
+
+    fn same_frame_term(&mut self, codebook: usize, lower_symbols: &[usize]) -> Result<&[f32]> {
+        let _ = (codebook, lower_symbols);
+        bail!("this paired LM runtime has no same-frame term")
+    }
+
     fn forward_logits_pair<'a>(
         &'a mut self,
         primary_symbols: &[usize],
         derived_symbols: &[usize],
         offset: usize,
     ) -> Result<(&'a [f32], &'a [f32])>;
+}
+
+struct LmCodecSameFrame<'a>(&'a mut dyn LmCodec);
+
+impl SameFrameModel for LmCodecSameFrame<'_> {
+    fn same_frame_term(&mut self, codebook: usize, lower_symbols: &[usize]) -> Result<&[f32]> {
+        self.0.same_frame_term(codebook, lower_symbols)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct PairedLmCodecSameFrame<'a>(&'a mut dyn PairedLmCodec);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SameFrameModel for PairedLmCodecSameFrame<'_> {
+    fn same_frame_term(&mut self, codebook: usize, lower_symbols: &[usize]) -> Result<&[f32]> {
+        self.0.same_frame_term(codebook, lower_symbols)
+    }
 }
 
 impl EcdcMetadata {
@@ -166,6 +243,7 @@ struct LmEntropyScratch {
     probability: ProbabilityScratch,
     cdf: CdfScratch,
     symbols: Vec<usize>,
+    frame: FrameCodingScratch,
 }
 
 impl LmEntropyScratch {
@@ -507,6 +585,10 @@ where
     )
 }
 
+/// Writes an `acv=2` header. The chunks that follow must come from an LM
+/// runtime that writes the same version; use
+/// [`encode_ecdc_header_with_bitstream_version`] with
+/// `lm_codec.bitstream_version()` when the runtime may write another one.
 pub fn encode_ecdc_header_with_options(
     codec: &dyn FrameCodec,
     audio_length: usize,
@@ -514,12 +596,31 @@ pub fn encode_ecdc_header_with_options(
     lm_hash: Option<String>,
     chunk_layout: Option<EcdcChunkLayout>,
 ) -> Result<Vec<u8>> {
+    encode_ecdc_header_with_bitstream_version(
+        codec,
+        audio_length,
+        source,
+        lm_hash,
+        chunk_layout,
+        QUANTIZED_LM_BITSTREAM_VERSION,
+    )
+}
+
+pub fn encode_ecdc_header_with_bitstream_version(
+    codec: &dyn FrameCodec,
+    audio_length: usize,
+    source: Option<&SourceAudioMetadata>,
+    lm_hash: Option<String>,
+    chunk_layout: Option<EcdcChunkLayout>,
+    bitstream_version: u8,
+) -> Result<Vec<u8>> {
     encode_ecdc_header_from_bundle_with_options(
         codec.metadata(),
         audio_length,
         source,
         lm_hash,
         chunk_layout,
+        bitstream_version,
     )
 }
 
@@ -529,8 +630,15 @@ fn encode_ecdc_header_from_bundle_with_options(
     source: Option<&SourceAudioMetadata>,
     lm_hash: Option<String>,
     chunk_layout: Option<EcdcChunkLayout>,
+    bitstream_version: u8,
 ) -> Result<Vec<u8>> {
-    let mut metadata = EcdcMetadata::from_bundle(bundle_meta, audio_length, source, lm_hash);
+    let mut metadata = EcdcMetadata::from_bundle_with_bitstream_version(
+        bundle_meta,
+        audio_length,
+        source,
+        lm_hash,
+        bitstream_version,
+    )?;
     if let Some(chunk_layout) = chunk_layout {
         metadata.lm_frame_length = Some(segment_frame_length(
             chunk_layout.samples,
@@ -746,25 +854,21 @@ fn encode_audio_to_ecdc_impl(
         );
     }
 
-    if lm_codec.bitstream_version() != QUANTIZED_LM_BITSTREAM_VERSION {
-        bail!(
-            "only q8 LM acv={} is supported, runtime provides acv={}",
-            QUANTIZED_LM_BITSTREAM_VERSION,
-            lm_codec.bitstream_version()
-        );
-    }
+    let bitstream_version = lm_codec.bitstream_version();
+    ensure_supported_bitstream_version(bitstream_version)?;
 
     let chunk_layout = ecdc_chunk_layout_from_ms(&model_meta, chunk_ms)?;
     let lm_hash = lm_codec
         .bitstream_lm_hash()
         .map(str::to_owned)
         .ok_or_else(|| anyhow::anyhow!("q8 LM runtime does not expose an LM hash"))?;
-    let header = encode_ecdc_header_with_options(
+    let header = encode_ecdc_header_with_bitstream_version(
         codec,
         shape[2],
         source,
         Some(lm_hash),
         chunk_ms.map(|_| chunk_layout),
+        bitstream_version,
     )?;
     emit(&header)?;
 
@@ -837,13 +941,8 @@ fn encode_audio_to_dual_ecdc_impl(
             shape[1]
         );
     }
-    if lm_codec.bitstream_version() != QUANTIZED_LM_BITSTREAM_VERSION {
-        bail!(
-            "paired LM acv={} is unsupported, expected acv={}",
-            lm_codec.bitstream_version(),
-            QUANTIZED_LM_BITSTREAM_VERSION,
-        );
-    }
+    let bitstream_version = lm_codec.bitstream_version();
+    ensure_supported_bitstream_version(bitstream_version)?;
 
     let primary_layout = ecdc_chunk_layout_from_ms(&primary_meta, chunk_ms)?;
     let derived_layout = ecdc_chunk_layout_from_ms(&derived_meta, chunk_ms)?;
@@ -865,6 +964,7 @@ fn encode_audio_to_dual_ecdc_impl(
         source,
         Some(primary_hash),
         chunk_ms.map(|_| primary_layout),
+        bitstream_version,
     )?)?;
     derived_emit(&encode_ecdc_header_from_bundle_with_options(
         &derived_meta,
@@ -872,6 +972,7 @@ fn encode_audio_to_dual_ecdc_impl(
         source,
         Some(derived_hash),
         chunk_ms.map(|_| derived_layout),
+        bitstream_version,
     )?)?;
 
     let fixed_lm_frame_length = chunk_ms.map(|_| {
@@ -1007,6 +1108,7 @@ fn encode_ecdc_segment_batch_impl(
         );
     }
     let encoded_frame_length = code_shape[2];
+    let parameters = entropy_parameters(lm_codec.metadata(), lm_codec.bitstream_version())?;
 
     for (segment_index, frame_length) in frame_lengths.iter().copied().enumerate() {
         if frame_length == 0 || frame_length > encoded_frame_length {
@@ -1023,8 +1125,7 @@ fn encode_ecdc_segment_batch_impl(
             &scales,
             segment_index,
             frame_length,
-            DEFAULT_FP_SCALE,
-            DEFAULT_MIN_RANGE,
+            parameters,
             1.0,
             entropy_scratch,
         )?;
@@ -1094,8 +1195,6 @@ fn encode_paired_codes_segment_batch_impl(
             scales,
             segment_index,
             frame_length,
-            DEFAULT_FP_SCALE,
-            DEFAULT_MIN_RANGE,
             1.0,
             primary_scratch,
             derived_scratch,
@@ -1192,18 +1291,21 @@ where
         ecdc_chunk_layout_for_chunk_count(&bundle_meta, &metadata, raw_chunks.len())?;
     let context = fixed_context_samples(chunk_layout.samples, chunk_layout.stride)?;
 
-    let lm_version = lm_codec.bitstream_version();
-    if lm_version != metadata.bitstream_version {
+    if !lm_codec.supports_bitstream_version(metadata.bitstream_version) {
         bail!(
             "payload requires LM bitstream acv={}, but bundle/runtime provides acv={}",
             metadata.bitstream_version,
-            lm_version,
+            lm_codec.bitstream_version(),
         );
     }
+    // The header selects the entropy rules; `validate_metadata` has already
+    // checked that its probability scale and minimum range match them.
+    let parameters = entropy_parameters(lm_codec.metadata(), metadata.bitstream_version)?;
+    lm_codec.prepare_bitstream_version(metadata.bitstream_version)?;
     let Some(expected_hash) = metadata.lm_hash.as_deref() else {
         bail!("q8 LM payload is missing required LM hash");
     };
-    let Some(actual_hash) = lm_codec.bitstream_lm_hash() else {
+    let Some(actual_hash) = lm_codec.prepared_lm_hash() else {
         bail!("q8 LM runtime does not expose an LM hash");
     };
     if actual_hash != expected_hash {
@@ -1266,8 +1368,7 @@ where
             &bundle_meta,
             &chunk,
             frame_length,
-            info.metadata.fp_scale,
-            info.metadata.min_range,
+            parameters,
             info.metadata.lm_tau.unwrap_or(1.0) as f64,
             &mut entropy_scratch,
         )?;
@@ -1359,8 +1460,7 @@ pub(crate) fn encode_lm_chunk_payload(
     scales: &Array2<f32>,
     batch_index: usize,
     frame_length: usize,
-    fp_scale: i64,
-    min_range: i64,
+    parameters: EntropyParameters,
     lm_tau: f64,
 ) -> Result<Vec<u8>> {
     let mut scratch = LmEntropyScratch::default();
@@ -1370,8 +1470,7 @@ pub(crate) fn encode_lm_chunk_payload(
         scales,
         batch_index,
         frame_length,
-        fp_scale,
-        min_range,
+        parameters,
         lm_tau,
         &mut scratch,
     )
@@ -1384,13 +1483,20 @@ fn encode_lm_chunk_payload_with_scratch(
     scales: &Array2<f32>,
     batch_index: usize,
     frame_length: usize,
-    fp_scale: i64,
-    min_range: i64,
+    parameters: EntropyParameters,
     lm_tau: f64,
     entropy_scratch: &mut LmEntropyScratch,
 ) -> Result<Vec<u8>> {
     let profile_enabled = std::env::var_os("ENCODEC_RS_PROFILE").is_some();
     let started = profile_enabled.then(Instant::now);
+    let EntropyParameters {
+        logit_step,
+        fp_scale,
+        min_range,
+    } = parameters;
+    // An encoder always writes the runtime's own version; a decode in
+    // between may have prepared another one.
+    lm_codec.prepare_bitstream_version(lm_codec.bitstream_version())?;
     let meta = lm_codec.metadata().clone();
     let mut payload = Vec::new();
     if meta.normalize {
@@ -1412,6 +1518,12 @@ fn encode_lm_chunk_payload_with_scratch(
     let mut lm_elapsed = 0.0_f64;
     let mut pdf_elapsed = 0.0_f64;
     let mut arithmetic_elapsed = 0.0_f64;
+    let same_frame = lm_codec.has_same_frame_term();
+    let probability = ProbabilityParameters {
+        tau: lm_tau,
+        logit_step,
+        fp_scale,
+    };
 
     for t in 0..frame_length {
         let lm_started = profile_enabled.then(Instant::now);
@@ -1421,17 +1533,45 @@ fn encode_lm_chunk_payload_with_scratch(
             lm_elapsed += lm_started.elapsed().as_secs_f64() * 1000.0;
         }
 
+        if same_frame {
+            // Each codebook is priced after the ones below it, so pricing
+            // and coding alternate; the time is reported as arithmetic.
+            entropy_scratch.frame.hold(logits);
+            for codebook in 0..meta.num_codebooks {
+                let value = codes[[batch_index, codebook, t]];
+                if value < 0 {
+                    bail!("code symbol must be non-negative, got {value}");
+                }
+                entropy_scratch.symbols[codebook] = value as usize;
+                input[[0, codebook, 0]] = value + 1;
+            }
+            let arithmetic_started = profile_enabled.then(Instant::now);
+            push_conditioned_frame(
+                &mut LmCodecSameFrame(&mut *lm_codec),
+                &mut entropy_scratch.frame,
+                meta.lm_cardinality(),
+                &entropy_scratch.symbols,
+                probability,
+                min_range,
+                &mut encoder,
+                &mut entropy_scratch.probability,
+                &mut entropy_scratch.cdf,
+            )?;
+            if let Some(arithmetic_started) = arithmetic_started {
+                arithmetic_elapsed += arithmetic_started.elapsed().as_secs_f64() * 1000.0;
+            }
+            states = next_states;
+            offset = next_offset;
+            continue;
+        }
+
         let pdf_started = profile_enabled.then(Instant::now);
         let pdf = probability_columns_from_flat_logits(
             logits,
             meta.lm_cardinality(),
             meta.num_codebooks,
             1,
-            ProbabilityParameters {
-                tau: lm_tau,
-                logit_step: meta.lm_entropy_logit_step(),
-                fp_scale,
-            },
+            probability,
             &mut entropy_scratch.probability,
         )?;
         if let Some(pdf_started) = pdf_started {
@@ -1488,14 +1628,15 @@ fn encode_paired_lm_chunk_payloads_with_scratch(
     scales: &Array2<f32>,
     batch_index: usize,
     frame_length: usize,
-    fp_scale: i64,
-    min_range: i64,
     lm_tau: f64,
     primary_scratch: &mut LmEntropyScratch,
     derived_scratch: &mut LmEntropyScratch,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     let primary_meta = lm_codec.primary_metadata().clone();
     let derived_meta = lm_codec.derived_metadata().clone();
+    let bitstream_version = lm_codec.bitstream_version();
+    let primary_parameters = entropy_parameters(&primary_meta, bitstream_version)?;
+    let derived_parameters = entropy_parameters(&derived_meta, bitstream_version)?;
     let mut primary_payload = Vec::new();
     let mut derived_payload = Vec::new();
     if primary_meta.normalize {
@@ -1518,9 +1659,58 @@ fn encode_paired_lm_chunk_payloads_with_scratch(
         );
     }
 
+    let same_frame = lm_codec.has_same_frame_term();
+
     for timestep in 0..frame_length {
         let (primary_logits, derived_logits) =
             lm_codec.forward_logits_pair(&primary_input, &derived_input, timestep)?;
+        if same_frame {
+            primary_scratch.frame.hold(primary_logits);
+            derived_scratch.frame.hold(derived_logits);
+            for codebook in 0..primary_meta.num_codebooks {
+                let value = codes[[batch_index, codebook, timestep]];
+                if value < 0 {
+                    bail!("code symbol must be non-negative, got {value}");
+                }
+                primary_scratch.symbols[codebook] = value as usize;
+                primary_input[codebook] = value as usize + 1;
+                if codebook < derived_meta.num_codebooks {
+                    derived_scratch.symbols[codebook] = value as usize;
+                    derived_input[codebook] = value as usize + 1;
+                }
+            }
+            for (meta, parameters, scratch, encoder) in [
+                (
+                    &primary_meta,
+                    primary_parameters,
+                    &mut *primary_scratch,
+                    &mut primary_encoder,
+                ),
+                (
+                    &derived_meta,
+                    derived_parameters,
+                    &mut *derived_scratch,
+                    &mut derived_encoder,
+                ),
+            ] {
+                push_conditioned_frame(
+                    &mut PairedLmCodecSameFrame(&mut *lm_codec),
+                    &mut scratch.frame,
+                    meta.lm_cardinality(),
+                    &scratch.symbols,
+                    ProbabilityParameters {
+                        tau: lm_tau,
+                        logit_step: parameters.logit_step,
+                        fp_scale: parameters.fp_scale,
+                    },
+                    parameters.min_range,
+                    encoder,
+                    &mut scratch.probability,
+                    &mut scratch.cdf,
+                )?;
+            }
+            continue;
+        }
         let primary_pdf = probability_columns_from_flat_logits(
             primary_logits,
             primary_meta.lm_cardinality(),
@@ -1528,8 +1718,8 @@ fn encode_paired_lm_chunk_payloads_with_scratch(
             1,
             ProbabilityParameters {
                 tau: lm_tau,
-                logit_step: primary_meta.lm_entropy_logit_step(),
-                fp_scale,
+                logit_step: primary_parameters.logit_step,
+                fp_scale: primary_parameters.fp_scale,
             },
             &mut primary_scratch.probability,
         )?;
@@ -1540,8 +1730,8 @@ fn encode_paired_lm_chunk_payloads_with_scratch(
             1,
             ProbabilityParameters {
                 tau: lm_tau,
-                logit_step: derived_meta.lm_entropy_logit_step(),
-                fp_scale,
+                logit_step: derived_parameters.logit_step,
+                fp_scale: derived_parameters.fp_scale,
             },
             &mut derived_scratch.probability,
         )?;
@@ -1564,8 +1754,8 @@ fn encode_paired_lm_chunk_payloads_with_scratch(
             primary_meta.lm_cardinality(),
             primary_meta.num_codebooks,
             &primary_scratch.symbols,
-            fp_scale,
-            min_range,
+            primary_parameters.fp_scale,
+            primary_parameters.min_range,
             &mut primary_scratch.cdf,
         )?;
         derived_encoder.push_valid_pdf_symbols_with_scratch(
@@ -1573,8 +1763,8 @@ fn encode_paired_lm_chunk_payloads_with_scratch(
             derived_meta.lm_cardinality(),
             derived_meta.num_codebooks,
             &derived_scratch.symbols,
-            fp_scale,
-            min_range,
+            derived_parameters.fp_scale,
+            derived_parameters.min_range,
             &mut derived_scratch.cdf,
         )?;
     }
@@ -1619,30 +1809,16 @@ pub fn encode_lm_chunk_evidence(
         );
     }
 
-    let payload = encode_lm_chunk_payload(
-        lm_codec,
-        codes,
-        scale,
-        0,
-        frame_length,
-        DEFAULT_FP_SCALE,
-        DEFAULT_MIN_RANGE,
-        1.0,
-    )?;
+    let parameters = entropy_parameters(&meta, lm_codec.bitstream_version())?;
+    let payload =
+        encode_lm_chunk_payload(lm_codec, codes, scale, 0, frame_length, parameters, 1.0)?;
     let entropy_offset = if meta.normalize { 4 } else { 0 };
     if payload.len() < entropy_offset {
         bail!("LM payload is shorter than its normalization scale");
     }
     let entropy = payload[entropy_offset..].to_vec();
-    let (recovered_codes, recovered_scale) = decode_lm_chunk_codes(
-        lm_codec,
-        &meta,
-        &payload,
-        frame_length,
-        DEFAULT_FP_SCALE,
-        DEFAULT_MIN_RANGE,
-        1.0,
-    )?;
+    let (recovered_codes, recovered_scale) =
+        decode_lm_chunk_codes(lm_codec, &meta, &payload, frame_length, parameters, 1.0)?;
     if recovered_codes != *codes {
         bail!("LM qualification round trip changed one or more code symbols");
     }
@@ -1663,8 +1839,7 @@ fn decode_lm_chunk_codes(
     model_meta: &FrameBundleMetadata,
     payload: &[u8],
     frame_length: usize,
-    fp_scale: i64,
-    min_range: i64,
+    parameters: EntropyParameters,
     lm_tau: f64,
 ) -> Result<(Array3<i64>, Array2<f32>)> {
     let mut scratch = LmEntropyScratch::default();
@@ -1673,8 +1848,7 @@ fn decode_lm_chunk_codes(
         model_meta,
         payload,
         frame_length,
-        fp_scale,
-        min_range,
+        parameters,
         lm_tau,
         &mut scratch,
     )
@@ -1686,12 +1860,16 @@ fn decode_lm_chunk_codes_with_scratch(
     model_meta: &FrameBundleMetadata,
     payload: &[u8],
     frame_length: usize,
-    fp_scale: i64,
-    min_range: i64,
+    parameters: EntropyParameters,
     lm_tau: f64,
     entropy_scratch: &mut LmEntropyScratch,
 ) -> Result<(Array3<i64>, Array2<f32>)> {
     let profile_enabled = std::env::var_os("ENCODEC_RS_PROFILE").is_some();
+    let EntropyParameters {
+        logit_step: lm_logit_step,
+        fp_scale,
+        min_range,
+    } = parameters;
     let mut cursor = Cursor::new(payload);
     let scale = if model_meta.normalize {
         let bytes = read_exactly(&mut cursor, 4)?;
@@ -1711,7 +1889,6 @@ fn decode_lm_chunk_codes_with_scratch(
     let mut offset = 0_i64;
     let mut input = Array3::<i64>::zeros((1, model_meta.num_codebooks, 1));
     entropy_scratch.prepare_symbols(model_meta.num_codebooks);
-    let lm_logit_step = lm_codec.metadata().lm_entropy_logit_step();
     let lm_cardinality = lm_codec.metadata().lm_cardinality();
     let lm_window_frame_length = lm_codec.lm_window_frame_length().max(1);
     if frame_length > lm_window_frame_length {
@@ -1724,6 +1901,12 @@ fn decode_lm_chunk_codes_with_scratch(
     let mut lm_elapsed = 0.0_f64;
     let mut pdf_elapsed = 0.0_f64;
     let mut arithmetic_elapsed = 0.0_f64;
+    let same_frame = lm_codec.has_same_frame_term();
+    let probability = ProbabilityParameters {
+        tau: lm_tau,
+        logit_step: lm_logit_step,
+        fp_scale,
+    };
 
     for t in 0..frame_length {
         let lm_started = profile_enabled.then(Instant::now);
@@ -1733,35 +1916,50 @@ fn decode_lm_chunk_codes_with_scratch(
             lm_elapsed += lm_started.elapsed().as_secs_f64() * 1000.0;
         }
 
-        let pdf_started = profile_enabled.then(Instant::now);
-        let pdf = probability_columns_from_flat_logits(
-            logits,
-            lm_cardinality,
-            model_meta.num_codebooks,
-            1,
-            ProbabilityParameters {
-                tau: lm_tau,
-                logit_step: lm_logit_step,
-                fp_scale,
-            },
-            &mut entropy_scratch.probability,
-        )?;
-        if let Some(pdf_started) = pdf_started {
-            pdf_elapsed += pdf_started.elapsed().as_secs_f64() * 1000.0;
-        }
+        if same_frame {
+            entropy_scratch.frame.hold(logits);
+            let arithmetic_started = profile_enabled.then(Instant::now);
+            pull_conditioned_frame(
+                &mut LmCodecSameFrame(&mut *lm_codec),
+                &mut entropy_scratch.frame,
+                lm_cardinality,
+                probability,
+                min_range,
+                &mut decoder,
+                &mut entropy_scratch.probability,
+                &mut entropy_scratch.cdf,
+                &mut entropy_scratch.symbols,
+            )?;
+            if let Some(arithmetic_started) = arithmetic_started {
+                arithmetic_elapsed += arithmetic_started.elapsed().as_secs_f64() * 1000.0;
+            }
+        } else {
+            let pdf_started = profile_enabled.then(Instant::now);
+            let pdf = probability_columns_from_flat_logits(
+                logits,
+                lm_cardinality,
+                model_meta.num_codebooks,
+                1,
+                probability,
+                &mut entropy_scratch.probability,
+            )?;
+            if let Some(pdf_started) = pdf_started {
+                pdf_elapsed += pdf_started.elapsed().as_secs_f64() * 1000.0;
+            }
 
-        let arithmetic_started = profile_enabled.then(Instant::now);
-        decoder.pull_valid_pdf_symbols_into_with_scratch(
-            pdf,
-            lm_cardinality,
-            model_meta.num_codebooks,
-            fp_scale,
-            min_range,
-            &mut entropy_scratch.cdf,
-            &mut entropy_scratch.symbols,
-        )?;
-        if let Some(arithmetic_started) = arithmetic_started {
-            arithmetic_elapsed += arithmetic_started.elapsed().as_secs_f64() * 1000.0;
+            let arithmetic_started = profile_enabled.then(Instant::now);
+            decoder.pull_valid_pdf_symbols_into_with_scratch(
+                pdf,
+                lm_cardinality,
+                model_meta.num_codebooks,
+                fp_scale,
+                min_range,
+                &mut entropy_scratch.cdf,
+                &mut entropy_scratch.symbols,
+            )?;
+            if let Some(arithmetic_started) = arithmetic_started {
+                arithmetic_elapsed += arithmetic_started.elapsed().as_secs_f64() * 1000.0;
+            }
         }
 
         for codebook in 0..model_meta.num_codebooks {
@@ -2154,6 +2352,7 @@ mod tests {
                     encode_model: "unused".into(),
                     decode_model: "unused".into(),
                     lm_quant_weight_model: None,
+                    lm_extension_weight_model: None,
                     lm_dim: Some(4),
                     lm_num_layers: Some(1),
                     lm_past_context: Some(0),
@@ -2217,6 +2416,7 @@ mod tests {
             encode_model: "encode_frame.onnx".into(),
             decode_model: "decode_frame.onnx".into(),
             lm_quant_weight_model: Some("lm_weights_q8.bin".into()),
+            lm_extension_weight_model: None,
             lm_dim: Some(128),
             lm_num_layers: Some(1),
             lm_past_context: Some(0),
@@ -2542,6 +2742,7 @@ mod tests {
     #[test]
     fn lm_mapping_uses_bos_then_previous_codes_plus_one() {
         let mut lm = TracingLm::new(4);
+        let parameters = entropy_parameters(lm.metadata(), QUANTIZED_LM_BITSTREAM_VERSION).unwrap();
         let mut codes = Array3::<i64>::zeros((1, 2, 4));
         codes[[0, 0, 0]] = 0;
         codes[[0, 1, 0]] = 3;
@@ -2554,17 +2755,8 @@ mod tests {
         let scale = f32::from_bits(0x3f12_3456);
         let scales = Array2::from_elem((1, 1), scale);
 
-        let payload = encode_lm_chunk_payload(
-            &mut lm,
-            &codes,
-            &scales,
-            0,
-            4,
-            DEFAULT_FP_SCALE,
-            DEFAULT_MIN_RANGE,
-            1.0,
-        )
-        .unwrap();
+        let payload =
+            encode_lm_chunk_payload(&mut lm, &codes, &scales, 0, 4, parameters, 1.0).unwrap();
 
         assert_eq!(&payload[..4], &scale.to_be_bytes());
         assert_eq!(
@@ -2577,17 +2769,7 @@ mod tests {
             ]
         );
 
-        encode_lm_chunk_payload(
-            &mut lm,
-            &codes,
-            &scales,
-            0,
-            1,
-            DEFAULT_FP_SCALE,
-            DEFAULT_MIN_RANGE,
-            1.0,
-        )
-        .unwrap();
+        encode_lm_chunk_payload(&mut lm, &codes, &scales, 0, 1, parameters, 1.0).unwrap();
         assert_eq!(lm.calls.last(), Some(&(0, vec![0, 0])));
     }
 
@@ -2616,22 +2798,95 @@ mod tests {
         );
     }
 
+    /// The paired encoder writes both streams with the LM's version, and each
+    /// stays byte-identical to a separate encode of that profile.
+    #[cfg(feature = "native-kernel")]
+    #[test]
+    fn paired_streams_match_separate_encodes_for_every_bitstream_version() {
+        use crate::format::FINE_GRID_LM_BITSTREAM_VERSION;
+        use crate::native_kernel::NativeFrameCodec;
+        use crate::portable_lm::{PortableLmCodec, PortablePairedLmCodec};
+        use std::path::Path;
+
+        let bundles = Path::new(env!("CARGO_MANIFEST_DIR")).join("dist/wasm-fixed-bundles/bundles");
+        let primary_dir = bundles.join("encodec_48khz_12kbps_1333ms");
+        let derived_dir = bundles.join("encodec_48khz_6kbps_1333ms");
+        if [&primary_dir, &derived_dir].iter().any(|dir| {
+            !dir.join("lm_weights_q8.bin").exists() || !dir.join("encoder/weights.f32le").exists()
+        }) {
+            eprintln!("skipping paired bitstream test; fixed bundles are unavailable");
+            return;
+        }
+
+        // Two chunks of a deterministic stereo signal: tones plus noise.
+        let samples = 70_000;
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let audio = Array3::from_shape_fn((1, 2, samples), |(_, channel, sample)| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let noise = ((seed >> 40) as f32 / (1_u64 << 24) as f32 - 0.5) * 0.05;
+            let phase = sample as f32 * (220.0 + 110.0 * channel as f32) / 48_000.0;
+            0.3 * (phase * std::f32::consts::TAU).sin() + noise
+        });
+
+        let mut sizes = Vec::new();
+        for version in [
+            QUANTIZED_LM_BITSTREAM_VERSION,
+            FINE_GRID_LM_BITSTREAM_VERSION,
+        ] {
+            let separate = |dir: &Path| {
+                let mut codec = NativeFrameCodec::from_bundle_dir_with_encoder(dir).unwrap();
+                let mut lm = PortableLmCodec::from_dir(dir)
+                    .unwrap()
+                    .with_bitstream_version(version)
+                    .unwrap();
+                encode_audio_to_ecdc_with_options(&mut codec, &mut lm, &audio, None, 1, true, None)
+                    .unwrap()
+            };
+
+            let mut codec = NativeFrameCodec::from_bundle_dir_with_encoder(&primary_dir).unwrap();
+            let mut lm = PortablePairedLmCodec::from_dirs(&primary_dir, &derived_dir).unwrap();
+            lm.set_bitstream_version(version).unwrap();
+            let paired = encode_audio_view_to_dual_ecdc_with_options(
+                &mut codec,
+                &mut lm,
+                audio.view(),
+                None,
+                1,
+                true,
+                None,
+            )
+            .unwrap();
+
+            for stream in [&paired.primary, &paired.derived] {
+                let header: EcdcMetadata = read_ecdc_header(&mut Cursor::new(stream)).unwrap();
+                assert_eq!(header.bitstream_version, version);
+            }
+            assert!(
+                paired.primary == separate(&primary_dir),
+                "primary differs at acv={version}"
+            );
+            assert!(
+                paired.derived == separate(&derived_dir),
+                "derived differs at acv={version}"
+            );
+            sizes.push((paired.primary.len(), paired.derived.len()));
+        }
+        assert!(
+            sizes[1].0 < sizes[0].0 && sizes[1].1 < sizes[0].1,
+            "{sizes:?}"
+        );
+    }
+
     #[test]
     fn lm_chunk_rejects_internal_reset_instead_of_inserting_bos() {
         let mut lm = TracingLm::new(2);
+        let parameters = entropy_parameters(lm.metadata(), QUANTIZED_LM_BITSTREAM_VERSION).unwrap();
         let codes = Array3::<i64>::zeros((1, 2, 4));
         let scales = Array2::from_elem((1, 1), 1.0);
-        let error = encode_lm_chunk_payload(
-            &mut lm,
-            &codes,
-            &scales,
-            0,
-            4,
-            DEFAULT_FP_SCALE,
-            DEFAULT_MIN_RANGE,
-            1.0,
-        )
-        .unwrap_err();
+        let error =
+            encode_lm_chunk_payload(&mut lm, &codes, &scales, 0, 4, parameters, 1.0).unwrap_err();
 
         assert!(error.to_string().contains("exceeds LM positional capacity"));
         assert!(lm.calls.is_empty());
