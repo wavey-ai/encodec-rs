@@ -173,6 +173,84 @@ fn fine_grid_stream_is_smaller_and_decodes_to_the_same_codes_and_audio() {
     assert_eq!(legacy_audio.audio, fine_audio.audio);
 }
 
+/// `acv=5` ends each chunk with only the bits a decoder cannot supply;
+/// `acv=2` keeps its full ending, byte for byte.
+#[test]
+fn fine_grid_chunks_end_with_the_shortest_arithmetic_tail() {
+    let Some(dir) = bundle_dir() else { return };
+    let audio = fixture_audio();
+    let bundle_json = std::fs::read_to_string(dir.join("bundle.json")).unwrap();
+    let weights = std::fs::read(dir.join("lm_weights_q8.bin")).unwrap();
+    let extension = std::fs::read(dir.join(EXTENSION)).unwrap();
+
+    let fine = lm_ecdc_decode_chunks_versioned(&bundle_json, fine_stream(&dir)).unwrap();
+    for chunk in &fine.chunks {
+        let mut decoder = QuantizedLmChunkDecoder::new_with_bitstream_version(
+            &bundle_json,
+            &weights,
+            Some(&extension),
+            &chunk.payload,
+            FINE_GRID_LM_BITSTREAM_VERSION,
+        )
+        .unwrap();
+        let codes = decoder.pull_all(chunk.frame_length).unwrap();
+        // Nothing is left to trim.
+        assert_eq!(decoder.shortest_payload(), chunk.payload);
+        assert_ne!(chunk.payload.last(), Some(&0));
+
+        // Bits past the end read as zeros, so zero bytes change nothing.
+        let mut padded = chunk.payload.clone();
+        padded.extend_from_slice(&[0, 0]);
+        let mut padded_decoder = QuantizedLmChunkDecoder::new_with_bitstream_version(
+            &bundle_json,
+            &weights,
+            Some(&extension),
+            &padded,
+            FINE_GRID_LM_BITSTREAM_VERSION,
+        )
+        .unwrap();
+        assert_eq!(padded_decoder.pull_all(chunk.frame_length).unwrap(), codes);
+    }
+
+    let legacy_stream = encode(&dir, &audio, Some(QUANTIZED_LM_BITSTREAM_VERSION));
+    let legacy = lm_ecdc_decode_chunks_versioned(&bundle_json, &legacy_stream).unwrap();
+    let mut spare = 0;
+    for chunk in &legacy.chunks {
+        let decode = |payload: &[u8]| {
+            let mut decoder = QuantizedLmChunkDecoder::new_with_bitstream_version(
+                &bundle_json,
+                &weights,
+                None,
+                payload,
+                QUANTIZED_LM_BITSTREAM_VERSION,
+            )?;
+            let codes = decoder.pull_all(chunk.frame_length)?;
+            Ok::<_, anyhow::Error>((codes, decoder.shortest_payload()))
+        };
+        let (codes, shortest) = decode(&chunk.payload).unwrap();
+        assert!(shortest.len() <= chunk.payload.len());
+        spare += chunk.payload.len() - shortest.len();
+
+        // acv=2 still needs every byte it wrote: its decoder does not fill
+        // in zeros, so the shortened payload is refused, not misread.
+        if shortest.len() < chunk.payload.len() {
+            let error = decode(&shortest).unwrap_err();
+            assert!(error.to_string().contains("exhausted"), "{error}");
+        }
+        // The zero-filling decoder reads the shortened payload exactly.
+        let mut filled = QuantizedLmChunkDecoder::new_zero_filled(
+            &bundle_json,
+            &weights,
+            None,
+            &shortest,
+            QUANTIZED_LM_BITSTREAM_VERSION,
+        )
+        .unwrap();
+        assert_eq!(filled.pull_all(chunk.frame_length).unwrap(), codes);
+    }
+    assert!(spare > 0, "the acv=2 chunks carried no spare ending bytes");
+}
+
 #[test]
 fn a_decoder_that_assumes_the_wrong_version_never_returns_the_codes_silently() {
     let Some(dir) = bundle_dir() else { return };

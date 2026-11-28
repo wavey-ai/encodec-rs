@@ -223,7 +223,7 @@ The final CDF value is exactly `2^24`.
 
 These are the `acv=2` rules.
 
-The `acv=5` rules change two constants and refine the LM. They change nothing else.
+The `acv=5` rules change two constants, refine the LM, and shorten the end of each chunk's arithmetic stream. They change nothing else.
 
 `acv=5` rounds logits to a `1/64` grid, whatever step the bundle declares.
 
@@ -259,15 +259,27 @@ A frame is therefore coded one codebook at a time, in codebook order. The traver
 
 The LM transformer still runs once per frame and predicts all codebooks in parallel. Only the correction is sequential within a frame.
 
+`acv=2` ends a chunk's arithmetic stream by writing every pending bit of the coder's low bound.
+
+`acv=5` ends it with the fewest bits that still decode. After the last symbol the encoder picks the value in `low..=high` with the most trailing zero bits, the smallest such value on a tie. It writes that value's bits down to its lowest set bit, pads the last byte with zero bits, and drops trailing zero bytes.
+
+An `acv=5` decoder reads zero bits past the end of the stream. An `acv=2` decoder fails when the stream runs out.
+
+A chunk payload is at least four bytes long. An `acv=5` encoder appends zero bytes to a shorter payload. The decoder ignores them, as it ignores any trailing zero bytes.
+
+A truncated `acv=5` stream therefore decodes to wrong codes without an arithmetic error. The chunk length and CRC-32 detect truncation, as they detect any other damage.
+
+The first `acv=5` build (commit `8114243`) wrote the `acv=2` ending. Current decoders read its streams, because the extra bits are a valid continuation. That build's decoder stops on current streams with an exhausted-stream error. It does not return wrong codes.
+
 The header's `lmh` is the SHA-256 of the extension file for `acv=5`, and of the q8 file for `acv=2`.
 
-`acv=5` payloads carry the same codes as `acv=2` payloads and are 5.6% to 6.6% smaller on the measured music tracks.
+`acv=5` payloads carry the same codes as `acv=2` payloads and are 5.7% to 7.2% smaller on the measured music tracks. The shorter ending accounts for 0.06% to 0.57% of that, about 2 bytes per chunk.
 
 The header fields `acv` and `fp` must agree. A decoder rejects any other pairing.
 
 Encoders write `acv=2` by default. A decoder built before `acv=5` rejects `acv=5` payloads. A bundle without an extension file reads and writes `acv=2` only.
 
-`acv=5` has exact round-trip evidence on Apple silicon and in a WebAssembly build, scalar and SIMD, of the entropy decoder run under Node. It has no x86-64 or in-browser evidence yet. It needs the cross-platform qualification that `acv=2` received.
+`acv=5` has exact byte-for-byte cross-encode and cross-decode evidence across Apple silicon (dot-product and plain NEON), Linux x86-64 (all five shipped fixed profiles, see [`CROSS_ARCH_PARITY.md`](../CROSS_ARCH_PARITY.md)), and a WebAssembly build, scalar and SIMD, of the entropy decoder run under Node. It still needs in-browser qualification after rebuilding `dist/wasm-fixed-bundles/pkg`.
 
 The same-frame term departs from the Profile 1 LM contract below, which has the LM predict all codebooks of one time in parallel with no dependence inside a frame. Profile 1 would have to adopt the term explicitly to use it.
 

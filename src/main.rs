@@ -26,6 +26,19 @@ enum Commands {
         /// Bundle names to assemble, in manifest order.
         bundles: Vec<String>,
     },
+    /// Report where a file's container bytes go and what tighter chunk
+    /// endings and framing would save. It writes nothing. Every chunk is
+    /// decoded again from its shortened payload to prove the codes and scale
+    /// survive. `acv=5` chunks already end the short way.
+    #[cfg(feature = "ecdc")]
+    ContainerReport {
+        /// Bundle directory holding bundle.json and the LM weights.
+        #[arg(long)]
+        bundle: std::path::PathBuf,
+        /// ECDC file to analyse.
+        #[arg(long)]
+        input: std::path::PathBuf,
+    },
     /// Build the LM extension file that `acv=5` reads beside a bundle's q8
     /// LM weights, and record it in the bundle's bundle.json.
     #[cfg(feature = "ecdc")]
@@ -102,6 +115,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             bundles,
         } => fix_bundles(&out_dir, &onnx_bundles_dir, &bundles),
         #[cfg(feature = "ecdc")]
+        Commands::ContainerReport { bundle, input } => {
+            container_report(&bundle, &input).map_err(|error| format!("{error:#}").into())
+        }
+        #[cfg(feature = "ecdc")]
         Commands::BuildLmExtension {
             bundle,
             float_weights,
@@ -135,6 +152,141 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } => encode_native(&bundle, &input, &output, bitstream_version)
             .map_err(|error| error.to_string().into()),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Container report: where a file's structural bytes go.
+// ---------------------------------------------------------------------------
+
+/// Bytes of an unsigned LEB128 integer.
+#[cfg(feature = "ecdc")]
+fn varint_len(value: usize) -> usize {
+    let bits = (usize::BITS - value.leading_zeros()).max(1) as usize;
+    bits.div_ceil(7)
+}
+
+#[cfg(feature = "ecdc")]
+fn container_report(bundle_dir: &std::path::Path, input: &std::path::Path) -> anyhow::Result<()> {
+    use anyhow::{bail, Context};
+    use encodec_rs::chunk_decode::{lm_ecdc_decode_chunks_versioned, QuantizedLmChunkDecoder};
+    use encodec_rs::format::FINE_GRID_LM_BITSTREAM_VERSION;
+    use encodec_rs::metadata::FrameBundleMetadata;
+
+    let read = |name: &str| {
+        std::fs::read(bundle_dir.join(name))
+            .with_context(|| format!("failed to read {name} in {}", bundle_dir.display()))
+    };
+    let bundle_json = String::from_utf8(read("bundle.json")?).context("bundle.json is not UTF-8")?;
+    let bundle: FrameBundleMetadata =
+        serde_json::from_str(&bundle_json).context("failed to parse bundle.json")?;
+    let weights = read(
+        bundle
+            .lm_quant_weight_model
+            .as_deref()
+            .context("bundle does not include lm_quant_weight_model")?,
+    )?;
+    let file =
+        std::fs::read(input).with_context(|| format!("failed to read {}", input.display()))?;
+    let parsed = lm_ecdc_decode_chunks_versioned(&bundle_json, &file)?;
+    let version = parsed.metadata.bitstream_version;
+    let extension = if version == FINE_GRID_LM_BITSTREAM_VERSION {
+        Some(read(
+            bundle
+                .lm_extension_weight_model
+                .as_deref()
+                .context("the stream is acv=5 but the bundle has no LM extension")?,
+        )?)
+    } else {
+        None
+    };
+
+    // Current framing: a 4-byte length and a 4-byte CRC-32 before each payload.
+    const CHUNK_FRAMING: usize = 8;
+    let scale_bytes = if bundle.normalize { 4 } else { 0 };
+    let chunks = parsed.chunks.len();
+    let payload_bytes: usize = parsed.chunks.iter().map(|chunk| chunk.payload.len()).sum();
+    let header_bytes = file
+        .len()
+        .checked_sub(payload_bytes + CHUNK_FRAMING * chunks)
+        .context("chunk payloads exceed the file length")?;
+
+    let mut tight_payload_bytes = 0_usize;
+    let mut tight_length_bytes = 0_usize;
+    for (index, chunk) in parsed.chunks.iter().enumerate() {
+        let mut decoder = QuantizedLmChunkDecoder::new_with_bitstream_version(
+            &bundle_json,
+            &weights,
+            extension.as_deref(),
+            &chunk.payload,
+            version,
+        )?;
+        let codes = decoder.pull_all(chunk.frame_length)?;
+        let tight = decoder.shortest_payload();
+        if tight.len() > chunk.payload.len() {
+            bail!("chunk {index}: the shortened payload is longer than the original");
+        }
+        // The shortened payload, and the original, through the decoder a
+        // tighter format would use.
+        for payload in [&tight, &chunk.payload] {
+            let mut check = QuantizedLmChunkDecoder::new_zero_filled(
+                &bundle_json,
+                &weights,
+                extension.as_deref(),
+                payload,
+                version,
+            )?;
+            if check.pull_all(chunk.frame_length)? != codes
+                || check.scale().to_bits() != decoder.scale().to_bits()
+            {
+                bail!("chunk {index}: the zero-filling decoder returned different codes");
+            }
+        }
+        tight_payload_bytes += tight.len();
+        tight_length_bytes += varint_len(tight.len());
+    }
+
+    let current = file.len();
+    let percent = |bytes: usize| {
+        let change = 100.0 * (bytes as f64 - current as f64) / current as f64;
+        (change * 1000.0).round() / 1000.0
+    };
+    let layout = |bytes: usize| serde_json::json!({ "bytes": bytes, "changePercent": percent(bytes) });
+    let tight_ending = header_bytes + CHUNK_FRAMING * chunks + tight_payload_bytes;
+    let tight_varint_crc32 = header_bytes + tight_length_bytes + 4 * chunks + tight_payload_bytes;
+    let tight_varint_crc16 = header_bytes + tight_length_bytes + 2 * chunks + tight_payload_bytes;
+    // docs/profile-1-container.md: 100 + 20 * chunk_count structural bytes.
+    let profile_1 = |payloads: usize| 100 + 20 * chunks + payloads;
+
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "input": input.display().to_string(),
+            "acv": version,
+            "chunks": chunks,
+            "roundTrip": "every chunk decodes to the same codes and scale from its shortened payload",
+            "current": {
+                "fileBytes": current,
+                "headerBytes": header_bytes,
+                "framingBytes": CHUNK_FRAMING * chunks,
+                "scaleBytes": scale_bytes * chunks,
+                "arithmeticBytes": payload_bytes - scale_bytes * chunks,
+            },
+            "tightEnding": {
+                "arithmeticBytes": tight_payload_bytes - scale_bytes * chunks,
+                "savedBytes": payload_bytes - tight_payload_bytes,
+                "savedBytesPerChunk":
+                    ((payload_bytes - tight_payload_bytes) as f64 / chunks.max(1) as f64 * 100.0).round() / 100.0,
+            },
+            "layouts": {
+                "tightEnding": layout(tight_ending),
+                "tightEndingVarintLength": layout(tight_varint_crc32),
+                "tightEndingVarintLengthCrc16": layout(tight_varint_crc16),
+                "profile1Proposed": layout(profile_1(payload_bytes)),
+                "profile1ProposedTightEnding": layout(profile_1(tight_payload_bytes)),
+            },
+        }))?
+    );
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

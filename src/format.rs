@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ecdc_presets::fixed_context_samples;
+use crate::arithmetic::StreamEnding;
 use crate::metadata::FrameBundleMetadata;
 
 pub const DEFAULT_FP_SCALE: i64 = 1 << 13;
@@ -16,8 +17,10 @@ pub const QUANTIZED_LM_BITSTREAM_VERSION: u8 = 2;
 /// snap to 1/64 and probabilities are counted at 2^16, and the q8 LM runs
 /// with the bundle's extension file applied (`lm_extension_weight_model`):
 /// finer attention weights, plus a term that conditions each codebook on the
-/// lower codebooks of the same frame. Payloads are about 6% smaller for the
-/// same codes. The number skips 3 and 4, which the Wavey Python coder and the
+/// lower codebooks of the same frame. Each chunk's arithmetic stream also
+/// ends with only the bits a decoder cannot supply, where `acv=2` writes
+/// about two bytes more. Payloads are about 6% smaller for the same codes.
+/// The number skips 3 and 4, which the Wavey Python coder and the
 /// layered-ECDC design note already use for other formats.
 pub const FINE_GRID_LM_BITSTREAM_VERSION: u8 = 5;
 pub const FINE_GRID_LOGIT_STEP: f64 = 1.0 / 64.0;
@@ -34,6 +37,8 @@ pub struct EntropyParameters {
     pub logit_step: f64,
     pub fp_scale: i64,
     pub min_range: i64,
+    /// How each chunk's arithmetic stream ends.
+    pub ending: StreamEnding,
 }
 
 pub fn is_supported_bitstream_version(bitstream_version: u8) -> bool {
@@ -70,12 +75,14 @@ pub fn entropy_parameters(
             logit_step: FINE_GRID_LOGIT_STEP,
             fp_scale: FINE_GRID_FP_SCALE,
             min_range: DEFAULT_MIN_RANGE,
+            ending: StreamEnding::Shortest,
         });
     }
     Ok(EntropyParameters {
         logit_step: bundle.lm_entropy_logit_step(),
         fp_scale: DEFAULT_FP_SCALE,
         min_range: DEFAULT_MIN_RANGE,
+        ending: StreamEnding::Full,
     })
 }
 
@@ -497,6 +504,7 @@ mod tests {
         assert_eq!(coarse.logit_step, 2.1_f32 as f64);
         assert_eq!(coarse.fp_scale, 1 << 13);
         assert_eq!(coarse.min_range, 2);
+        assert_eq!(coarse.ending, StreamEnding::Full);
 
         // The fine-grid rules do not depend on what the bundle declares.
         bundle.lm_entropy_logit_step = Some(4.0);
@@ -504,6 +512,7 @@ mod tests {
         assert_eq!(fine.logit_step, 1.0 / 64.0);
         assert_eq!(fine.fp_scale, 1 << 16);
         assert_eq!(fine.min_range, 2);
+        assert_eq!(fine.ending, StreamEnding::Shortest);
         assert!(entropy_parameters(&bundle, 3).is_err());
 
         let metadata = EcdcMetadata::from_bundle_with_bitstream_version(

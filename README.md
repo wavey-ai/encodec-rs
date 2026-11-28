@@ -347,15 +347,16 @@ repository-specific and is not the proposed Profile 1 container.
 ### Entropy versions
 
 Two entropy versions share the arithmetic coder, chunk framing and codes. They
-differ in how sharply the LM's predictions reach the coder.
+differ in how sharply the LM's predictions reach the coder, and in how a
+chunk's arithmetic stream ends.
 
-| `acv` | LM weights | Logit grid | Probability scale (`fp`) | Written by default |
-| --- | --- | --- | --- | --- |
-| 2 | `lm_weights_q8.bin` | bundle `lm_entropy_logit_step` (2.1) | 2^13 | yes |
-| 5 | `lm_weights_q8.bin` + `lm_extension_acv5.bin` | 1/64 | 2^16 | no |
+| `acv` | LM weights | Logit grid | Probability scale (`fp`) | Chunk ending | Written by default |
+| --- | --- | --- | --- | --- | --- |
+| 2 | `lm_weights_q8.bin` | bundle `lm_entropy_logit_step` (2.1) | 2^13 | full | yes |
+| 5 | `lm_weights_q8.bin` + `lm_extension_acv5.bin` | 1/64 | 2^16 | shortest | no |
 
 `acv=5` is lossless against `acv=2`: both carry identical codes and scales, so
-the decoded PCM is bit-identical. Its files are smaller for three reasons:
+the decoded PCM is bit-identical. Its files are smaller for four reasons:
 
 - **Finer grid.** The coarse 2.1 grid throws away most of what the LM
   predicts. This is most of the gain, about 5.5%.
@@ -366,21 +367,26 @@ the decoded PCM is bit-identical. Its files are smaller for three reasons:
   frames only. The extension adds a correction to codebook `k` computed from
   codebooks `0..k-1` of the same frame, built from the codec's own RVQ
   vectors. About 0.5%.
+- **Shortest chunk ending.** `acv=2` ends each chunk by writing every pending
+  bit of the coder's state. `acv=5` writes only the bits a decoder needs and
+  the decoder reads zeros after them. That saves about 2 bytes per chunk:
+  0.1% at 12 kbps, 0.6% at 3 kbps.
 
 | Profile | Tracks | `acv=2` bytes | `acv=5` bytes | Change |
 | --- | ---: | ---: | ---: | ---: |
-| 3 kbps, 2 codebooks | 3 | 181,775 | 169,703 | −6.64% |
-| 6 kbps, 4 codebooks | 3 | 368,245 | 343,804 | −6.64% |
-| 12 kbps, 7 codebooks | 3 | 662,497 | 620,383 | −6.36% |
-| 12 kbps, 8 codebooks | 8 | 1,982,595 | 1,859,991 | −6.18% |
-| 24 kbps, 16 codebooks | 3 | 1,590,446 | 1,501,100 | −5.62% |
+| 3 kbps, 2 codebooks | 3 | 181,775 | 168,736 | −7.17% |
+| 6 kbps, 4 codebooks | 3 | 368,245 | 342,843 | −6.90% |
+| 12 kbps, 7 codebooks | 3 | 662,497 | 619,425 | −6.50% |
+| 12 kbps, 8 codebooks | 8 | 1,982,595 | 1,857,521 | −6.31% |
+| 24 kbps, 16 codebooks | 3 | 1,590,446 | 1,500,172 | −5.68% |
 
 These are whole-file sizes, headers and chunk framing included, for full
-tracks of one album: all eight at 12 kbps (1,579 s, 10.04 → 9.42 kbps) and
-three at the other profiles (604 s). At 12 kbps the grid alone gives −5.5% and
-the extension a further −0.8%. The two tracks kept out of the strength fit
-shrink as much as the six used for it (−6.13% against −6.20% at 12 kbps). One
-album is a narrow sample; expect the figure to move on other material.
+tracks of one album: all eight at 12 kbps (1,579 s, 10.04 → 9.41 kbps) and
+three at the other profiles (604 s). At 12 kbps the grid alone gives −5.5%,
+the extension a further −0.8% and the chunk ending −0.1%. The two tracks kept
+out of the strength fit shrink as much as the six used for it (−6.25% against
+−6.33% at 12 kbps). One album is a narrow sample; expect the figure to move on
+other material.
 
 Decoders read both versions and follow the header. Encoders write `acv=2`
 unless told otherwise (`DEFAULT_WRITE_BITSTREAM_VERSION`), because a decoder
@@ -405,6 +411,29 @@ the fourth and fifth constructor arguments in JavaScript (`lmExtension` for
 rules returns wrong codes without an error. Use
 `lm_ecdc_decode_chunks_versioned` or
 `lmEcdcDecodeChunks(bundle, payload, true)` to accept both.
+
+#### The chunk ending
+
+When a chunk's last symbol is coded, the arithmetic coder holds a range
+`low..=high`, and any value in it decodes to the same symbols. `acv=2` writes
+`low` in full. `acv=5` picks the value in the range with the most trailing
+zero bits, writes it down to its last set bit, and drops zero bytes from the
+end of the stream. Its decoder reads zero bits once the data runs out. A
+payload that would be shorter than four bytes is padded with zero bytes, since
+the container rejects shorter chunks; the decoder ignores them.
+
+- A truncated `acv=5` stream decodes to wrong codes instead of failing inside
+  the coder. The chunk's length and CRC-32 catch truncation, so keep checking
+  them. An `acv=2` decoder still fails when its stream runs out.
+- The first `acv=5` build (commit `8114243`) wrote the full ending. Current
+  decoders read its files. That build's decoder stops on current files with
+  `arithmetic stream exhausted`; it does not return wrong codes.
+
+`encodec-rs container-report --bundle <dir> --input <file.ecdc>` shows where
+a file's bytes go (header, chunk framing, scales, arithmetic data) and what
+other chunk layouts would cost. It writes nothing. The 8 bytes of length and
+CRC-32 per chunk are unchanged; shrinking them would be a container change,
+not an entropy version.
 
 #### The LM extension file
 
@@ -468,13 +497,16 @@ A whole 168 s track at 12 kbps encodes in 29.7 s as `acv=2` and 30.3 s as
 both. The scalar (non-SIMD) WebAssembly path is far slower for either
 version; it has not been timed.
 
-`acv=5` round trips exactly on Apple silicon (both the dot-product and plain
-NEON kernels), and a WebAssembly build of the entropy decoder, scalar and
-SIMD, run under Node decodes natively written streams to the same codes. It
-has not been run on x86-64 or in a browser. Qualify it there before writing
-it in production, as was done for `acv=2`. `dist/wasm-fixed-bundles/pkg` and
-the runtime scripts beside it predate `acv=5` and must be rebuilt before the
-browser runtime can read or write it.
+`acv=5` and `acv=2` round trip byte-for-byte identically across Apple silicon
+(both dot-product and plain NEON kernels) and Linux x86-64 (SSE4.1 native
+neural kernels + scalar q8 LM) across all five fixed profiles, and a
+WebAssembly build of the entropy decoder, scalar and SIMD, run under Node
+decodes natively written streams to the same codes. See
+[`CROSS_ARCH_PARITY.md`](CROSS_ARCH_PARITY.md) for the full cross-OS matrix,
+determinism invariants, and CI checks. `acv=5` has not yet been qualified in a
+browser; `dist/wasm-fixed-bundles/pkg` and the runtime scripts beside it
+predate `acv=5` and must be rebuilt before the browser runtime can read or
+write it.
 
 ## Release bundle layout
 

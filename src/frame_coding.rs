@@ -8,7 +8,7 @@
 //! same order so that both sides run the same arithmetic.
 use anyhow::{bail, Result};
 
-use crate::arithmetic::{ArithmeticDecoder, ArithmeticEncoder, CdfScratch};
+use crate::arithmetic::{ArithmeticDecoder, ArithmeticEncoder, CdfScratch, StreamEnding};
 use crate::entropy::{
     probability_columns_from_flat_logits, ProbabilityParameters, ProbabilityScratch,
 };
@@ -38,6 +38,26 @@ pub(crate) fn load_lm_weights(
     };
     weights.validate_for_metadata(meta)?;
     Ok(weights)
+}
+
+/// The container rejects a chunk payload shorter than this.
+const MIN_CHUNK_PAYLOAD_BYTES: usize = 4;
+
+/// Ends a chunk's arithmetic stream as `ending` says and appends it to the
+/// chunk payload, which may already hold the scale.
+pub(crate) fn finish_chunk_payload(
+    encoder: &mut ArithmeticEncoder,
+    ending: StreamEnding,
+    payload: &mut Vec<u8>,
+) {
+    payload.extend_from_slice(&encoder.finish_with(ending));
+    if ending == StreamEnding::Shortest {
+        // A decoder reads zeros past the end, so zero bytes are free
+        // padding. Only a payload with no scale can be this short.
+        while payload.len() < MIN_CHUNK_PAYLOAD_BYTES {
+            payload.push(0);
+        }
+    }
 }
 
 /// Runs one LM step and encodes the frame's symbols.
@@ -331,6 +351,43 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    /// The container needs four payload bytes. A shortest ending is padded
+    /// with zero bytes, which its decoder supplies anyway; a full ending is
+    /// left exactly as the coder wrote it.
+    #[test]
+    fn a_short_chunk_payload_is_padded_only_for_the_shortest_ending() -> Result<()> {
+        let pdf = [0.5_f64, 0.5];
+        let finish = |ending: StreamEnding, prefix: &[u8]| -> Result<Vec<u8>> {
+            let mut encoder = ArithmeticEncoder::new(ARITHMETIC_TOTAL_RANGE_BITS)?;
+            encoder.push_pdf_symbols(&pdf, 2, 1, &[1], 1 << 16, 2)?;
+            let mut payload = prefix.to_vec();
+            finish_chunk_payload(&mut encoder, ending, &mut payload);
+            Ok(payload)
+        };
+        let mut raw = ArithmeticEncoder::new(ARITHMETIC_TOTAL_RANGE_BITS)?;
+        raw.push_pdf_symbols(&pdf, 2, 1, &[1], 1 << 16, 2)?;
+        let full = raw.finish();
+        assert_eq!(finish(StreamEnding::Full, &[])?, full);
+
+        // One bit is enough for this symbol; the rest is padding.
+        let shortest = finish(StreamEnding::Shortest, &[])?;
+        assert_eq!(shortest, vec![1, 0, 0, 0]);
+        let mut decoder = ArithmeticDecoder::new_with_ending(
+            shortest,
+            ARITHMETIC_TOTAL_RANGE_BITS,
+            StreamEnding::Shortest,
+        )?;
+        assert_eq!(decoder.pull_symbols(&pdf, 2, 1, 1 << 16, 2)?, vec![1]);
+
+        // With a scale in front there is nothing to pad.
+        let scale = 0.25_f32.to_be_bytes();
+        assert_eq!(
+            finish(StreamEnding::Shortest, &scale)?,
+            [&scale[..], &[1]].concat()
+        );
+        Ok(())
     }
 
     #[test]

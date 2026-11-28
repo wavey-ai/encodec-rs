@@ -1,5 +1,7 @@
 use anyhow::{bail, Result};
 
+use crate::fp_env::Ieee754Guard;
+
 const EPS_EDGE: f64 = 9.094_947_017_729_282e-13;
 const EPS_PERTURB: f64 = 8.673_617_379_884_035e-19;
 
@@ -8,12 +10,14 @@ fn counts_from_pdf_flat(pdf: &[f64], fp_scale: i64, out: &mut Vec<i64>) {
     let scale = fp_scale as f64;
     for (idx, (value, count)) in pdf.iter().zip(out.iter_mut()).enumerate() {
         let mut x = value.max(0.0) * scale;
-        let frac = x - x.floor();
+        let mut floored = libm::floor(x);
+        let frac = x - floored;
         if frac <= EPS_EDGE || frac >= 1.0 - EPS_EDGE {
             let sign = if idx % 2 == 0 { -1.0 } else { 1.0 };
             x = (x + sign * EPS_PERTURB).max(0.0);
+            floored = libm::floor(x);
         }
-        *count = x.floor() as i64;
+        *count = floored as i64;
     }
 }
 
@@ -128,6 +132,7 @@ fn deterministic_cdf_multi_impl<'a, const VALID_PDF: bool>(
     min_range: i64,
     scratch: &'a mut CdfScratch,
 ) -> Result<&'a [i64]> {
+    let _fp_guard = Ieee754Guard::enter();
     if n_bins == 0 || n_cols == 0 {
         bail!("pdf matrix must be non-empty");
     }
@@ -296,11 +301,49 @@ impl BitReader {
     }
 }
 
+/// The value in `low..=high` with the most trailing zero bits, and how many
+/// of the `window` bits (most significant first) must be stored for a
+/// decoder that supplies zeros for the rest.
+fn shortest_tail(low: u64, high: u64, window: u32) -> (u64, u32) {
+    debug_assert!(low <= high);
+    for zeros in (1..=window).rev() {
+        let step = 1_u128 << zeros;
+        let value = (low as u128).div_ceil(step) * step;
+        if value <= high as u128 {
+            return (value as u64, window - zeros);
+        }
+    }
+    (low, window)
+}
+
+fn strip_trailing_zero_bytes(bytes: &mut Vec<u8>) {
+    while bytes.last() == Some(&0) {
+        bytes.pop();
+    }
+}
+
+/// How an arithmetic stream ends. The entropy version of a stream fixes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamEnding {
+    /// Every remaining bit of the coder's low bound is written, and a
+    /// decoder fails if the data runs out. Used by `acv=2`.
+    Full,
+    /// Only the bits a decoder cannot supply are written, and a decoder
+    /// reads zeros past the end of the data. About two bytes shorter per
+    /// stream. Used by `acv=5`.
+    Shortest,
+}
+
 pub struct ArithmeticEncoder {
     total_range_bits: u32,
     low: u64,
     high: u64,
     max_bit: i32,
+    /// Number of unresolved E3 underflow bits (straddling the interval midpoint).
+    /// Each bit resolves to the complement of the next emitted MSB, keeping
+    /// `max_bit` bounded and matching arbitrary-precision arithmetic coding
+    /// bit-for-bit.
+    pending_e3: usize,
     writer: BitWriter,
 }
 
@@ -314,6 +357,7 @@ impl ArithmeticEncoder {
             low: 0,
             high: 0,
             max_bit: -1,
+            pending_e3: 0,
             writer: BitWriter::new(),
         })
     }
@@ -406,12 +450,59 @@ impl ArithmeticEncoder {
     }
 
     pub fn finish(&mut self) -> Vec<u8> {
-        while self.max_bit >= 0 {
-            let bit = ((self.low >> self.max_bit as u32) & 1) as u8;
-            self.writer.push_bit(bit);
+        if self.max_bit >= 0 {
+            let msb = ((self.low >> self.max_bit as u32) & 1) as u8;
+            self.writer.push_bit(msb);
             self.max_bit -= 1;
+            let follow = 1 - msb;
+            while self.pending_e3 > 0 {
+                self.writer.push_bit(follow);
+                self.pending_e3 -= 1;
+            }
+            while self.max_bit >= 0 {
+                let bit = ((self.low >> self.max_bit as u32) & 1) as u8;
+                self.writer.push_bit(bit);
+                self.max_bit -= 1;
+            }
         }
         std::mem::replace(&mut self.writer, BitWriter::new()).finish()
+    }
+
+    /// Ends the stream as `ending` says.
+    pub fn finish_with(&mut self, ending: StreamEnding) -> Vec<u8> {
+        match ending {
+            StreamEnding::Full => self.finish(),
+            StreamEnding::Shortest => self.finish_minimal(),
+        }
+    }
+
+    /// Ends the stream with the fewest bytes that still decode, for a
+    /// decoder that reads zero bits past the end of its data
+    /// ([`ArithmeticDecoder::new_zero_filled`]).
+    ///
+    /// [`ArithmeticEncoder::finish`] writes every remaining bit of `low`.
+    /// Any value in `low..=high` decodes to the same symbols, so this writes
+    /// the one with the most trailing zeros and leaves those zeros out,
+    /// along with any zero bytes that then end the stream.
+    pub fn finish_minimal(&mut self) -> Vec<u8> {
+        if self.pending_e3 > 0 {
+            // When E3 bits are pending, `low < 0.5 <= high`, so `1` followed by
+            // all zeros is strictly inside `low..=high` and has the maximum
+            // possible number of trailing zeros (`pending_e3 + max_bit`).
+            self.writer.push_bit(1);
+            self.pending_e3 = 0;
+        } else {
+            let window = (self.max_bit + 1) as u32;
+            let (value, kept) = shortest_tail(self.low, self.high, window);
+            for index in 0..kept {
+                let bit = ((value >> (window - 1 - index)) & 1) as u8;
+                self.writer.push_bit(bit);
+            }
+        }
+        self.max_bit = -1;
+        let mut bytes = std::mem::replace(&mut self.writer, BitWriter::new()).finish();
+        strip_trailing_zero_bytes(&mut bytes);
+        bytes
     }
 
     fn delta(&self) -> u64 {
@@ -426,7 +517,24 @@ impl ArithmeticEncoder {
                 self.low -= b1 << self.max_bit as u32;
                 self.high -= b1 << self.max_bit as u32;
                 self.max_bit -= 1;
-                self.writer.push_bit(b1 as u8);
+                let bit = b1 as u8;
+                self.writer.push_bit(bit);
+                let follow = 1 - bit;
+                while self.pending_e3 > 0 {
+                    self.writer.push_bit(follow);
+                    self.pending_e3 -= 1;
+                }
+            } else {
+                break;
+            }
+        }
+        while self.max_bit >= 1 {
+            let quarter = 1_u64 << (self.max_bit as u32 - 1);
+            if self.low >= quarter && self.high < 3 * quarter {
+                self.low -= quarter;
+                self.high -= quarter;
+                self.max_bit -= 1;
+                self.pending_e3 += 1;
             } else {
                 break;
             }
@@ -471,7 +579,13 @@ pub struct ArithmeticDecoder {
     high: u64,
     current: u64,
     max_bit: i32,
+    /// Unresolved E3 underflow bits matching [`ArithmeticEncoder::pending_e3`].
+    pending_e3: usize,
     reader: BitReader,
+    /// Read zero bits once the data runs out instead of failing.
+    zero_fill: bool,
+    /// Bits taken from the stream so far, filled zeros included.
+    pulled_bits: usize,
 }
 
 impl ArithmeticDecoder {
@@ -485,8 +599,61 @@ impl ArithmeticDecoder {
             high: 0,
             current: 0,
             max_bit: -1,
+            pending_e3: 0,
             reader: BitReader::new(data),
+            zero_fill: false,
+            pulled_bits: 0,
         })
+    }
+
+    /// A decoder for a stream that ends as `ending` says.
+    pub fn new_with_ending(
+        data: Vec<u8>,
+        total_range_bits: u32,
+        ending: StreamEnding,
+    ) -> Result<Self> {
+        match ending {
+            StreamEnding::Full => Self::new(data, total_range_bits),
+            StreamEnding::Shortest => Self::new_zero_filled(data, total_range_bits),
+        }
+    }
+
+    /// A decoder for streams ended by [`ArithmeticEncoder::finish_minimal`]:
+    /// it reads zero bits past the end of `data`. It also decodes streams
+    /// ended by [`ArithmeticEncoder::finish`].
+    ///
+    /// A truncated stream no longer fails here, so the container has to
+    /// protect the payload length and bytes (as the ECDC chunk CRC does).
+    pub fn new_zero_filled(data: Vec<u8>, total_range_bits: u32) -> Result<Self> {
+        let mut decoder = Self::new(data, total_range_bits)?;
+        decoder.zero_fill = true;
+        Ok(decoder)
+    }
+
+    /// The bytes [`ArithmeticEncoder::finish_minimal`] would have written
+    /// for the symbols decoded so far. Call it after the last symbol of a
+    /// stream ended by [`ArithmeticEncoder::finish`]: the decoder then holds
+    /// the encoder's final interval, which is all the shorter ending needs.
+    pub fn shortest_stream(&self) -> Vec<u8> {
+        let window = (self.max_bit + 1) as u32;
+        let prefix = self.pulled_bits - (window as usize + self.pending_e3);
+        let mut writer = BitWriter::new();
+        for index in 0..prefix {
+            // Bits the reader never had are zeros it filled in.
+            let byte = self.reader.data.get(index / 8).copied().unwrap_or(0);
+            writer.push_bit((byte >> (index % 8)) & 1);
+        }
+        if self.pending_e3 > 0 {
+            writer.push_bit(1);
+        } else {
+            let (value, kept) = shortest_tail(self.low, self.high, window);
+            for index in 0..kept {
+                writer.push_bit(((value >> (window - 1 - index)) & 1) as u8);
+            }
+        }
+        let mut bytes = writer.finish();
+        strip_trailing_zero_bytes(&mut bytes);
+        bytes
     }
 
     pub fn pull_symbols(
@@ -587,19 +754,40 @@ impl ArithmeticDecoder {
         self.high - self.low + 1
     }
 
-    fn flush_common_prefix(&mut self) {
+    fn flush_common_prefix(&mut self) -> Result<()> {
         while self.max_bit >= 0 {
             let b1 = self.low >> self.max_bit as u32;
             let b2 = self.high >> self.max_bit as u32;
             if b1 == b2 {
-                self.low -= b1 << self.max_bit as u32;
-                self.high -= b1 << self.max_bit as u32;
-                self.current -= b1 << self.max_bit as u32;
+                let top = b1 << self.max_bit as u32;
+                self.low -= top;
+                self.high -= top;
+                self.current = self
+                    .current
+                    .checked_sub(top)
+                    .ok_or_else(|| anyhow::anyhow!("arithmetic decoder state underflow"))?;
                 self.max_bit -= 1;
+                self.pending_e3 = 0;
             } else {
                 break;
             }
         }
+        while self.max_bit >= 1 {
+            let quarter = 1_u64 << (self.max_bit as u32 - 1);
+            if self.low >= quarter && self.high < 3 * quarter {
+                self.low -= quarter;
+                self.high -= quarter;
+                self.current = self
+                    .current
+                    .checked_sub(quarter)
+                    .ok_or_else(|| anyhow::anyhow!("arithmetic decoder E3 state underflow"))?;
+                self.max_bit -= 1;
+                self.pending_e3 += 1;
+            } else {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn pull_symbol(
@@ -610,17 +798,21 @@ impl ArithmeticDecoder {
         col: usize,
     ) -> Result<usize> {
         while self.delta() < (1_u64 << self.total_range_bits) {
-            let bit = self
-                .reader
-                .pull_bit()
-                .ok_or_else(|| anyhow::anyhow!("arithmetic stream exhausted"))?
-                as u64;
+            let bit = match self.reader.pull_bit() {
+                Some(bit) => bit as u64,
+                None if self.zero_fill => 0,
+                None => bail!("arithmetic stream exhausted"),
+            };
+            self.pulled_bits += 1;
             self.low <<= 1;
             self.high = (self.high << 1) | 1;
             self.current = (self.current << 1) | bit;
             self.max_bit += 1;
         }
 
+        if self.current < self.low || self.current > self.high {
+            bail!("arithmetic decoder value outside active interval");
+        }
         let total = 1_u64 << self.total_range_bits;
         let range = self.delta();
         let target = (((self.current - self.low + 1) * total) - 1) / range;
@@ -648,7 +840,7 @@ impl ArithmeticDecoder {
         let base = self.low;
         self.low = base + (range * cum_low) / total;
         self.high = base + (range * cum_high) / total - 1;
-        self.flush_common_prefix();
+        self.flush_common_prefix()?;
         Ok(symbol)
     }
 }
@@ -656,6 +848,251 @@ impl ArithmeticDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A deterministic CDF table and symbol stream for termination tests:
+    /// skewed columns, so that some symbols cost a fraction of a bit and
+    /// others most of the coder's precision.
+    fn termination_fixture(seed: &mut u64, n_bins: usize, len: usize) -> (Vec<f64>, Vec<usize>) {
+        let mut next = || {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            *seed
+        };
+        let mut pdf: Vec<f64> = (0..n_bins)
+            .map(|_| ((next() >> 40) as f64 / (1_u64 << 24) as f64).powi(6) + 1e-9)
+            .collect();
+        let sum: f64 = pdf.iter().sum();
+        for value in &mut pdf {
+            *value /= sum;
+        }
+        let symbols = (0..len)
+            .map(|_| (next() % n_bins as u64) as usize)
+            .collect();
+        (pdf, symbols)
+    }
+
+    #[test]
+    fn shortest_tail_picks_the_value_with_the_most_trailing_zeros() {
+        // (low, high, window) -> (value, stored bits)
+        assert_eq!(shortest_tail(0, 0, 0), (0, 0));
+        assert_eq!(shortest_tail(0, 5, 3), (0, 0));
+        assert_eq!(shortest_tail(1, 7, 3), (4, 1));
+        assert_eq!(shortest_tail(5, 7, 3), (6, 2));
+        assert_eq!(shortest_tail(5, 5, 3), (5, 3));
+        assert_eq!(shortest_tail(3, 4, 3), (4, 1));
+        // Exhaustive over a small window: the result is in range, and no
+        // value in range has more trailing zeros.
+        let window = 6_u32;
+        for low in 0..(1_u64 << window) {
+            for high in low..(1_u64 << window) {
+                let (value, kept) = shortest_tail(low, high, window);
+                assert!((low..=high).contains(&value));
+                let zeros = window - kept;
+                assert_eq!(value & ((1_u64 << zeros) - 1), 0);
+                let best = (low..=high)
+                    .map(|candidate| {
+                        if candidate == 0 {
+                            window
+                        } else {
+                            candidate.trailing_zeros().min(window)
+                        }
+                    })
+                    .max()
+                    .unwrap();
+                assert_eq!(zeros, best, "low {low} high {high}");
+            }
+        }
+    }
+
+    /// The shorter ending decodes to the same symbols, is never longer than
+    /// the full one, and is what a decoder of the full stream reconstructs.
+    #[test]
+    fn minimal_termination_round_trips_and_matches_the_decoder_side_rewrite() -> Result<()> {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let (mut saved, mut streams) = (0_usize, 0_usize);
+        for (n_bins, len) in [
+            (2_usize, 0_usize),
+            (2, 1),
+            (5, 3),
+            (64, 40),
+            (1024, 200),
+            (1024, 1624),
+        ] {
+            for _ in 0..12 {
+                let (pdf, symbols) = termination_fixture(&mut seed, n_bins, len);
+                let cdf = deterministic_cdf_multi(&pdf, n_bins, 1, 24, 1 << 16, 2)?;
+                let encode = |minimal: bool| -> Result<Vec<u8>> {
+                    let mut encoder = ArithmeticEncoder::new(24)?;
+                    for symbol in &symbols {
+                        encoder.push_symbol(*symbol, &cdf, n_bins, 1, 0)?;
+                    }
+                    Ok(if minimal {
+                        encoder.finish_minimal()
+                    } else {
+                        encoder.finish()
+                    })
+                };
+                let full = encode(false)?;
+                let minimal = encode(true)?;
+                assert!(minimal.len() <= full.len());
+                assert_ne!(minimal.last(), Some(&0));
+                saved += full.len() - minimal.len();
+                streams += 1;
+
+                let decode = |mut decoder: ArithmeticDecoder| -> Result<(Vec<usize>, Vec<u8>)> {
+                    let mut decoded = Vec::with_capacity(len);
+                    for _ in 0..len {
+                        decoded.push(decoder.pull_symbol(&cdf, n_bins, 1, 0)?);
+                    }
+                    Ok((decoded, decoder.shortest_stream()))
+                };
+                // The existing strict decoder on the existing ending.
+                let (decoded, rewritten) = decode(ArithmeticDecoder::new(full.clone(), 24)?)?;
+                assert_eq!(decoded, symbols);
+                assert_eq!(rewritten, minimal);
+                // The zero-filling decoder on both endings.
+                for stream in [&full, &minimal] {
+                    let (decoded, rewritten) =
+                        decode(ArithmeticDecoder::new_zero_filled(stream.clone(), 24)?)?;
+                    assert_eq!(decoded, symbols);
+                    assert_eq!(rewritten, minimal);
+                }
+            }
+        }
+        // The full ending carries about two spare bytes per stream.
+        assert!(
+            saved > streams,
+            "saved {saved} bytes over {streams} streams"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn e3_underflow_survives_deep_midpoint_straddles() -> Result<()> {
+        // Symbol 1 sits strictly straddling 0.5 with tiny width, driving hundreds
+        // of consecutive E3 underflow bits that would overflow u64 without E3.
+        let pdf = [0.499_f64, 0.002_f64, 0.499_f64];
+        let cdf = deterministic_cdf_multi(&pdf, 3, 1, 24, 1 << 16, 2)?;
+        for tail in [vec![], vec![0], vec![2], vec![0, 1, 2, 1, 1, 0]] {
+            let mut symbols = vec![1_usize; 40];
+            symbols.extend(tail);
+            let mut full_enc = ArithmeticEncoder::new(24)?;
+            let mut min_enc = ArithmeticEncoder::new(24)?;
+            for &sym in &symbols {
+                full_enc.push_symbol(sym, &cdf, 3, 1, 0)?;
+                min_enc.push_symbol(sym, &cdf, 3, 1, 0)?;
+                assert!(
+                    full_enc.max_bit <= 25,
+                    "E3 must keep max_bit bounded, got {}",
+                    full_enc.max_bit
+                );
+            }
+            let full = full_enc.finish();
+            let minimal = min_enc.finish_minimal();
+            assert!(minimal.len() <= full.len());
+
+            for (strict, stream) in [(true, &full), (false, &full), (false, &minimal)] {
+                let mut dec = if strict {
+                    ArithmeticDecoder::new(stream.clone(), 24)?
+                } else {
+                    ArithmeticDecoder::new_zero_filled(stream.clone(), 24)?
+                };
+                let mut decoded = Vec::with_capacity(symbols.len());
+                for _ in 0..symbols.len() {
+                    decoded.push(dec.pull_symbol(&cdf, 3, 1, 0)?);
+                }
+                assert_eq!(decoded, symbols);
+                assert_eq!(dec.shortest_stream(), minimal);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn e3_rescaling_matches_unscaled_u128_reference_bit_for_bit() -> Result<()> {
+        // Independent unscaled u128 encoder (equivalent to arbitrary-precision Python
+        // for streams staying below 120 active bits) to prove E3 changes zero bits.
+        fn encode_u128_ref(cdf: &[i64], symbols: &[usize], minimal: bool) -> Vec<u8> {
+            let total: u128 = 1_u128 << 24;
+            let mut low: u128 = 0;
+            let mut high: u128 = 0;
+            let mut max_bit: i32 = -1;
+            let mut writer = BitWriter::new();
+            for &sym in symbols {
+                while high - low + 1 < total {
+                    low <<= 1;
+                    high = (high << 1) | 1;
+                    max_bit += 1;
+                }
+                let range = high - low + 1;
+                let cum_high = cdf[sym] as u128;
+                let cum_low = if sym == 0 { 0 } else { cdf[sym - 1] as u128 };
+                let base = low;
+                low = base + (range * cum_low) / total;
+                high = base + (range * cum_high) / total - 1;
+                while max_bit >= 0 {
+                    let b1 = low >> max_bit as u32;
+                    let b2 = high >> max_bit as u32;
+                    if b1 == b2 {
+                        low -= b1 << max_bit as u32;
+                        high -= b1 << max_bit as u32;
+                        max_bit -= 1;
+                        writer.push_bit(b1 as u8);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if minimal {
+                let window = (max_bit + 1) as u32;
+                let mut chosen = (low, window);
+                for zeros in (1..=window).rev() {
+                    let step = 1_u128 << zeros;
+                    let value = low.div_ceil(step) * step;
+                    if value <= high {
+                        chosen = (value, window - zeros);
+                        break;
+                    }
+                }
+                let (value, kept) = chosen;
+                for index in 0..kept {
+                    writer.push_bit(((value >> (window - 1 - index)) & 1) as u8);
+                }
+                let mut bytes = writer.finish();
+                strip_trailing_zero_bytes(&mut bytes);
+                bytes
+            } else {
+                while max_bit >= 0 {
+                    writer.push_bit(((low >> max_bit as u32) & 1) as u8);
+                    max_bit -= 1;
+                }
+                writer.finish()
+            }
+        }
+
+        let pdf = [0.49_f64, 0.02_f64, 0.49_f64];
+        let cdf = deterministic_cdf_multi(&pdf, 3, 1, 24, 1 << 16, 2)?;
+        for symbols in [
+            vec![1; 10],
+            vec![1, 1, 1, 1, 1, 1, 1, 1, 0],
+            vec![1, 1, 1, 1, 1, 1, 1, 1, 2],
+            vec![0, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 0, 2],
+        ] {
+            let mut full_enc = ArithmeticEncoder::new(24)?;
+            let mut min_enc = ArithmeticEncoder::new(24)?;
+            for &sym in &symbols {
+                full_enc.push_symbol(sym, &cdf, 3, 1, 0)?;
+                min_enc.push_symbol(sym, &cdf, 3, 1, 0)?;
+            }
+            assert_eq!(full_enc.finish(), encode_u128_ref(&cdf, &symbols, false));
+            assert_eq!(
+                min_enc.finish_minimal(),
+                encode_u128_ref(&cdf, &symbols, true)
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn valid_pdf_fast_path_matches_the_defensive_cdf_path() {

@@ -209,8 +209,10 @@ impl SeamCursor {
     }
 
     fn ensure_span(&mut self, end_sample: usize) {
-        if end_sample.saturating_sub(self.emitted) > self.capacity {
-            self.grow(end_sample.saturating_sub(self.emitted));
+        let floor = self.emitted.min(self.collected);
+        let needed = end_sample.saturating_sub(floor);
+        if needed > self.capacity {
+            self.grow(needed);
         }
     }
 
@@ -245,6 +247,14 @@ impl SeamCursor {
     /// Adds one decoded planar model window (`channels * model_samples`) at
     /// `frame_index`, weighted across the window.
     pub fn add_decoded_frame(&mut self, frame_index: usize, window: &[f32]) -> Result<()> {
+        if window.len() % self.channels != 0 {
+            bail!(
+                "decoded frame {} length {} is not divisible by {} channels",
+                frame_index + 1,
+                window.len(),
+                self.channels,
+            );
+        }
         let decoded_samples = window.len() / self.channels;
         if decoded_samples < self.model_samples {
             bail!(
@@ -564,5 +574,41 @@ mod tests {
             expected_start = segment.end_frame;
         }
         assert_eq!(expected_start, audio_length);
+    }
+
+    #[test]
+    fn seam_cursor_does_not_overwrite_uncollected_ring_pcm_when_retain_full_is_false() {
+        let (channels, model, owned) = (1_usize, 64_960_usize, 64_000_usize);
+        let frame_count = 3_usize;
+        let audio_length = owned * frame_count;
+        let window0 = vec![0.25_f32; model];
+        let window1 = vec![0.50_f32; model];
+        let window2 = vec![-0.75_f32; model];
+
+        let mut cursor =
+            SeamCursor::new(channels, model, owned, audio_length, frame_count, false).unwrap();
+        cursor.add_decoded_frame(0, &window0).unwrap();
+        // Emits up to 63,520, so segment 0 (0..64,000) is not yet collected.
+        let first = cursor.emit_after_batch(1);
+        assert!(first.is_empty());
+
+        // Pushing frames 1 and 2 spans 0..192,480 from collected=0 (> initial
+        // ring capacity 131,072). `ensure_span` must grow before `final_ring`
+        // wraps and overwrites uncollected segment 0 PCM.
+        cursor.add_decoded_frame(1, &window1).unwrap();
+        cursor.add_decoded_frame(2, &window2).unwrap();
+        let mut segments = cursor.emit_after_batch(3);
+        segments.extend(cursor.flush());
+        assert_eq!(segments.len(), 3);
+
+        // Interior of segment 0 must still reflect window0 (+0.25), not window2 (-0.75).
+        let seg0 = cursor.segment_pcm(&segments[0]);
+        let expected_seg0 = float_to_s16(0.25);
+        for &sample in &seg0[1_000..60_000] {
+            assert!(
+                (sample as i32 - expected_seg0 as i32).abs() <= 1,
+                "segment 0 corrupted by ring wrap: got {sample}, expected {expected_seg0}",
+            );
+        }
     }
 }

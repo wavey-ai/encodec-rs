@@ -23,7 +23,8 @@ pub use crate::format::{
     QUANTIZED_LM_BITSTREAM_VERSION,
 };
 use crate::frame_coding::{
-    pull_conditioned_frame, push_conditioned_frame, FrameCodingScratch, SameFrameModel,
+    finish_chunk_payload, pull_conditioned_frame, push_conditioned_frame, FrameCodingScratch,
+    SameFrameModel,
 };
 use crate::metadata::FrameBundleMetadata;
 
@@ -1493,6 +1494,7 @@ fn encode_lm_chunk_payload_with_scratch(
         logit_step,
         fp_scale,
         min_range,
+        ending,
     } = parameters;
     // An encoder always writes the runtime's own version; a decode in
     // between may have prepared another one.
@@ -1605,7 +1607,7 @@ fn encode_lm_chunk_payload_with_scratch(
         offset = next_offset;
     }
 
-    payload.extend_from_slice(&encoder.finish());
+    finish_chunk_payload(&mut encoder, ending, &mut payload);
     if let Some(started) = started {
         let done = Instant::now();
         eprintln!(
@@ -1769,8 +1771,16 @@ fn encode_paired_lm_chunk_payloads_with_scratch(
         )?;
     }
 
-    primary_payload.extend_from_slice(&primary_encoder.finish());
-    derived_payload.extend_from_slice(&derived_encoder.finish());
+    finish_chunk_payload(
+        &mut primary_encoder,
+        primary_parameters.ending,
+        &mut primary_payload,
+    );
+    finish_chunk_payload(
+        &mut derived_encoder,
+        derived_parameters.ending,
+        &mut derived_payload,
+    );
     Ok((primary_payload, derived_payload))
 }
 
@@ -1869,6 +1879,7 @@ fn decode_lm_chunk_codes_with_scratch(
         logit_step: lm_logit_step,
         fp_scale,
         min_range,
+        ending,
     } = parameters;
     let mut cursor = Cursor::new(payload);
     let scale = if model_meta.normalize {
@@ -1883,7 +1894,8 @@ fn decode_lm_chunk_codes_with_scratch(
     };
     let remaining = payload.len().saturating_sub(cursor.position() as usize);
     let encoded = read_exactly(&mut cursor, remaining)?;
-    let mut decoder = ArithmeticDecoder::new(encoded, ARITHMETIC_TOTAL_RANGE_BITS)?;
+    let mut decoder =
+        ArithmeticDecoder::new_with_ending(encoded, ARITHMETIC_TOTAL_RANGE_BITS, ending)?;
     let mut codes = Array3::<i64>::zeros((1, model_meta.num_codebooks, frame_length));
     let mut states = lm_codec.initial_states(1)?;
     let mut offset = 0_i64;

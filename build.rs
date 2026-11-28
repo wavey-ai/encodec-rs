@@ -21,16 +21,21 @@ fn main() {
     }
 
     let shim_dir = Path::new("scripts/kernels/native");
-    cc::Build::new()
+    let mut build = cc::Build::new();
+    build
         .files([
             "scripts/kernels/encodec_convtranspose.c",
             "scripts/kernels/encodec_encoder.c",
         ])
-        .include(shim_dir)
+        .include(shim_dir);
+    let is_msvc = build.get_compiler().is_like_msvc();
+    if !is_msvc {
         // Match the non-relaxed WASM kernel: no contraction so the arithmetic
         // order is identical across the two backends.
-        .flag("-ffp-contract=off")
-        .opt_level(3)
-        .warnings(false)
-        .compile("encodec_custom_kernel");
+        build.flag("-ffp-contract=off");
+    }
+    if target_arch == "x86_64" && !is_msvc {
+        build.flag("-msse4.1");
+    }
+    build.opt_level(3).warnings(false).compile("encodec_custom_kernel");
 }

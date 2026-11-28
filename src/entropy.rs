@@ -1,6 +1,10 @@
 use anyhow::{bail, Result};
 
+use crate::fp_env::Ieee754Guard;
+
 const EXACT_EXP_CACHE_SLOTS: usize = 4096;
+const FINE_GRID_STEP: f64 = 1.0 / 64.0;
+const FINE_EXP_LUT_SLOTS: usize = 4096;
 const LOGIT_ROUND_EPSILON: f64 = f64::from_bits(0x3d70_0000_0000_0000);
 
 #[derive(Debug, Clone, Copy)]
@@ -33,10 +37,11 @@ pub struct ProbabilityScratch {
     exp_cache_keys: Vec<u64>,
     exp_cache_values: Vec<f64>,
     exp_cache_valid: Vec<u8>,
+    fine_exp_lut: Vec<f64>,
 }
 
 impl ProbabilityScratch {
-    fn prepare(&mut self, cardinality: usize, columns: usize) {
+    fn prepare(&mut self, cardinality: usize, columns: usize, fine_grid: bool) {
         self.pdf.resize(cardinality * columns, 0.0);
         self.quantized.resize(cardinality, 0.0);
         self.probs.resize(cardinality, 0.0);
@@ -45,7 +50,33 @@ impl ProbabilityScratch {
             self.exp_cache_values.resize(EXACT_EXP_CACHE_SLOTS, 0.0);
             self.exp_cache_valid.resize(EXACT_EXP_CACHE_SLOTS, 0);
         }
+        if fine_grid && self.fine_exp_lut.is_empty() {
+            self.fine_exp_lut.resize(FINE_EXP_LUT_SLOTS, 0.0);
+        }
     }
+}
+
+#[inline]
+fn exact_fine_grid_exp(
+    value: f64,
+    lut: &mut [f64],
+    keys: &mut [u64],
+    values: &mut [f64],
+    valid: &mut [u8],
+) -> f64 {
+    if value <= 0.0 && value >= -63.984_375 {
+        let index = (-value * 64.0) as usize;
+        if index < lut.len() && -(index as f64) * FINE_GRID_STEP == value {
+            let cached = lut[index];
+            if cached != 0.0 {
+                return cached;
+            }
+            let computed = libm::exp(value);
+            lut[index] = computed;
+            return computed;
+        }
+    }
+    exact_cached_exp(value, keys, values, valid)
 }
 
 fn exact_cached_exp(value: f64, keys: &mut [u64], values: &mut [f64], valid: &mut [u8]) -> f64 {
@@ -93,6 +124,7 @@ fn probability_columns_from_flat_logits_impl<'a, const OPTIMIZED: bool>(
     parameters: ProbabilityParameters,
     scratch: &'a mut ProbabilityScratch,
 ) -> Result<&'a [f64]> {
+    let _fp_guard = Ieee754Guard::enter();
     let parameters = parameters.validate()?;
     if cardinality == 0 || codebooks == 0 || steps == 0 {
         bail!("LM logit dimensions must be non-zero");
@@ -113,13 +145,15 @@ fn probability_columns_from_flat_logits_impl<'a, const OPTIMIZED: bool>(
         );
     }
 
-    scratch.prepare(cardinality, columns);
+    let fine_grid = OPTIMIZED && parameters.logit_step == FINE_GRID_STEP;
+    scratch.prepare(cardinality, columns, fine_grid);
     let pdf = &mut scratch.pdf;
     let quantized = &mut scratch.quantized;
     let probs = &mut scratch.probs;
     let exp_cache_keys = &mut scratch.exp_cache_keys;
     let exp_cache_values = &mut scratch.exp_cache_values;
     let exp_cache_valid = &mut scratch.exp_cache_valid;
+    let fine_exp_lut = &mut scratch.fine_exp_lut;
     let uniform = 1.0 / cardinality as f64;
     let near_pdf_threshold = 0.25 / parameters.fp_scale as f64;
     let unit_tau = parameters.tau == 1.0;
@@ -153,7 +187,15 @@ fn probability_columns_from_flat_logits_impl<'a, const OPTIMIZED: bool>(
                 .take(cardinality)
             {
                 let delta = quantized_value - max_value;
-                let value = if OPTIMIZED {
+                let value = if fine_grid {
+                    exact_fine_grid_exp(
+                        delta,
+                        fine_exp_lut,
+                        exp_cache_keys,
+                        exp_cache_values,
+                        exp_cache_valid,
+                    )
+                } else if OPTIMIZED {
                     exact_cached_exp(delta, exp_cache_keys, exp_cache_values, exp_cache_valid)
                 } else {
                     libm::exp(delta)
@@ -190,7 +232,7 @@ fn probability_columns_from_flat_logits_impl<'a, const OPTIMIZED: bool>(
 
 fn quantize_logit(value: f64, step: f64) -> f64 {
     let scaled = value / step;
-    (scaled + 0.5 - LOGIT_ROUND_EPSILON).floor() * step
+    libm::floor(scaled + 0.5 - LOGIT_ROUND_EPSILON) * step
 }
 
 #[cfg(test)]
@@ -226,56 +268,65 @@ mod tests {
     #[test]
     fn cached_probability_path_matches_uncached_path_bit_for_bit() {
         let configurations = [(1_usize, 1_usize, 1_usize), (7, 3, 2), (31, 2, 3)];
-        let parameters = ProbabilityParameters {
-            tau: 1.0,
-            logit_step: 2.1,
-            fp_scale: 1 << 13,
-        };
+        let param_sets = [
+            ProbabilityParameters {
+                tau: 1.0,
+                logit_step: 2.1,
+                fp_scale: 1 << 13,
+            },
+            ProbabilityParameters {
+                tau: 1.0,
+                logit_step: FINE_GRID_STEP,
+                fp_scale: 1 << 16,
+            },
+        ];
         let mut seed = 0xd1b5_4a32_d192_ed03_u64;
         let mut optimized_scratch = ProbabilityScratch::default();
         let mut reference_scratch = ProbabilityScratch::default();
 
-        for _ in 0..4 {
-            for (cardinality, codebooks, steps) in configurations {
-                let len = cardinality * codebooks * steps;
-                let mut logits = Vec::with_capacity(len);
-                for index in 0..len {
-                    seed = seed
-                        .wrapping_mul(6_364_136_223_846_793_005)
-                        .wrapping_add(1_442_695_040_888_963_407);
-                    let value = if index % 17 == 0 {
-                        0.0
-                    } else {
-                        ((seed >> 40) as i32 - 8_388_608) as f32 / 262_144.0
-                    };
-                    logits.push(value);
-                }
+        for parameters in param_sets {
+            for _ in 0..4 {
+                for (cardinality, codebooks, steps) in configurations {
+                    let len = cardinality * codebooks * steps;
+                    let mut logits = Vec::with_capacity(len);
+                    for index in 0..len {
+                        seed = seed
+                            .wrapping_mul(6_364_136_223_846_793_005)
+                            .wrapping_add(1_442_695_040_888_963_407);
+                        let value = if index % 17 == 0 {
+                            0.0
+                        } else {
+                            ((seed >> 40) as i32 - 8_388_608) as f32 / 262_144.0
+                        };
+                        logits.push(value);
+                    }
 
-                let optimized = probability_columns_from_flat_logits_impl::<true>(
-                    &logits,
-                    cardinality,
-                    codebooks,
-                    steps,
-                    parameters,
-                    &mut optimized_scratch,
-                )
-                .unwrap()
-                .iter()
-                .map(|value| value.to_bits())
-                .collect::<Vec<_>>();
-                let reference = probability_columns_from_flat_logits_impl::<false>(
-                    &logits,
-                    cardinality,
-                    codebooks,
-                    steps,
-                    parameters,
-                    &mut reference_scratch,
-                )
-                .unwrap()
-                .iter()
-                .map(|value| value.to_bits())
-                .collect::<Vec<_>>();
-                assert_eq!(optimized, reference);
+                    let optimized = probability_columns_from_flat_logits_impl::<true>(
+                        &logits,
+                        cardinality,
+                        codebooks,
+                        steps,
+                        parameters,
+                        &mut optimized_scratch,
+                    )
+                    .unwrap()
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>();
+                    let reference = probability_columns_from_flat_logits_impl::<false>(
+                        &logits,
+                        cardinality,
+                        codebooks,
+                        steps,
+                        parameters,
+                        &mut reference_scratch,
+                    )
+                    .unwrap()
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>();
+                    assert_eq!(optimized, reference);
+                }
             }
         }
     }

@@ -1,6 +1,6 @@
 //! Reusable packet decoder extracted unchanged from the browser bindings.
 //! SoundKit and the existing WASM API call this same entropy implementation.
-use crate::arithmetic::{ArithmeticDecoder, CdfScratch};
+use crate::arithmetic::{ArithmeticDecoder, CdfScratch, StreamEnding};
 use crate::binary::{read_chunk_payload, read_ecdc_header, read_exactly};
 use crate::ecdc_presets::fixed_context_samples;
 use crate::entropy::{ProbabilityParameters, ProbabilityScratch};
@@ -153,6 +153,46 @@ impl QuantizedLmChunkDecoder {
         payload: &[u8],
         bitstream_version: u8,
     ) -> Result<QuantizedLmChunkDecoder, anyhow::Error> {
+        Self::build(
+            bundle_json,
+            weights,
+            extension,
+            payload,
+            bitstream_version,
+            false,
+        )
+    }
+
+    /// Like [`QuantizedLmChunkDecoder::new_with_bitstream_version`], but bits
+    /// past the end of the payload always read as zeros, as they do for
+    /// `acv=5`. It decodes a payload that
+    /// [`QuantizedLmChunkDecoder::shortest_payload`] shortened, whatever the
+    /// version; `container-report` uses it to measure `acv=2` files.
+    pub fn new_zero_filled(
+        bundle_json: &str,
+        weights: &[u8],
+        extension: Option<&[u8]>,
+        payload: &[u8],
+        bitstream_version: u8,
+    ) -> Result<QuantizedLmChunkDecoder, anyhow::Error> {
+        Self::build(
+            bundle_json,
+            weights,
+            extension,
+            payload,
+            bitstream_version,
+            true,
+        )
+    }
+
+    fn build(
+        bundle_json: &str,
+        weights: &[u8],
+        extension: Option<&[u8]>,
+        payload: &[u8],
+        bitstream_version: u8,
+        zero_fill: bool,
+    ) -> Result<QuantizedLmChunkDecoder, anyhow::Error> {
         let meta = parse_bundle(bundle_json)?;
         validate_lm_metadata(&meta)?;
         let parameters = entropy_parameters(&meta, bitstream_version)?;
@@ -175,7 +215,15 @@ impl QuantizedLmChunkDecoder {
             lm,
             state,
             lm_window_frame_length,
-            decoder: ArithmeticDecoder::new(encoded, ARITHMETIC_TOTAL_RANGE_BITS)?,
+            decoder: ArithmeticDecoder::new_with_ending(
+                encoded,
+                ARITHMETIC_TOTAL_RANGE_BITS,
+                if zero_fill {
+                    StreamEnding::Shortest
+                } else {
+                    parameters.ending
+                },
+            )?,
             probability_scratch: ProbabilityScratch::default(),
             cdf_scratch: CdfScratch::default(),
             frame_scratch: FrameCodingScratch::default(),
@@ -188,6 +236,19 @@ impl QuantizedLmChunkDecoder {
 
     pub fn bitstream_version(&self) -> u8 {
         self.bitstream_version
+    }
+
+    /// This chunk's payload with the shortest arithmetic ending that
+    /// [`QuantizedLmChunkDecoder::new_zero_filled`] decodes to the same
+    /// codes. Call it after pulling every frame of the chunk. An `acv=5`
+    /// payload already ends that way and comes back unchanged.
+    pub fn shortest_payload(&self) -> Vec<u8> {
+        let mut payload = Vec::new();
+        if self.meta.normalize {
+            payload.extend_from_slice(&self.scale.to_be_bytes());
+        }
+        payload.extend_from_slice(&self.decoder.shortest_stream());
+        payload
     }
 
     pub fn lm_window_frame_length(&self) -> usize {

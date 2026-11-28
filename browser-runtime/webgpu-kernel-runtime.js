@@ -376,6 +376,9 @@ export function createLstmLayerOperation(kernels, options) {
     label,
   } = options;
   const gateSize = 4 * hiddenSize;
+  if (hiddenSize > 512) {
+    throw new Error(`WebGPU LSTM kernel supports hiddenSize <= 512, got ${hiddenSize}`);
+  }
   const projection = createConv1dOperation(kernels, {
     input,
     output: gates,
@@ -881,46 +884,60 @@ struct Params { sequenceLength: u32, hiddenSize: u32, gateSize: u32, padding: u3
 @group(0) @binding(3) var<storage, read_write> cell: array<f32>;
 @group(0) @binding(4) var<storage, read_write> outputValues: array<f32>;
 @group(0) @binding(5) var<uniform> params: Params;
-fn sigmoid(value: f32) -> f32 { return 1.0 / (1.0 + exp(-value)); }
-fn stableTanh(value: f32) -> f32 { return 2.0 * sigmoid(2.0 * value) - 1.0; }
+var<workgroup> sharedGates: array<f32, 2048>;
+var<workgroup> sharedHidden: array<f32, 512>;
+var<workgroup> sharedCell: array<f32, 512>;
+fn sigmoid(value: f32) -> f32 {
+  let clamped = clamp(value, -80.0, 80.0);
+  return 1.0 / (1.0 + exp(-clamped));
+}
+fn stableTanh(value: f32) -> f32 {
+  let clamped = clamp(2.0 * value, -80.0, 80.0);
+  return 2.0 / (1.0 + exp(-clamped)) - 1.0;
+}
 @compute @workgroup_size(256)
 fn main(@builtin(local_invocation_id) local: vec3<u32>) {
   let lane = local.x;
   let gateBlocks = params.gateSize / 4u;
   for (var time = 0u; time < params.sequenceLength; time++) {
-    if (time > 0u) {
-      for (var block = lane; block < gateBlocks; block += 256u) {
-        let gateOffset = time * params.gateSize + block * 4u;
-        var value = vec4(
-          gates[gateOffset],
-          gates[gateOffset + 1u],
-          gates[gateOffset + 2u],
-          gates[gateOffset + 3u],
-        );
+    let base = time * params.gateSize;
+    for (var block = lane; block < gateBlocks; block += 256u) {
+      let localGate = block * 4u;
+      let gateOffset = base + localGate;
+      var value = vec4(
+        gates[gateOffset],
+        gates[gateOffset + 1u],
+        gates[gateOffset + 2u],
+        gates[gateOffset + 3u],
+      );
+      if (time > 0u) {
         for (var index = 0u; index < params.hiddenSize; index++) {
-          value += hidden[index] * weights[block * params.hiddenSize + index];
+          value += sharedHidden[index] * weights[block * params.hiddenSize + index];
         }
-        gates[gateOffset] = value.x;
-        gates[gateOffset + 1u] = value.y;
-        gates[gateOffset + 2u] = value.z;
-        gates[gateOffset + 3u] = value.w;
       }
+      sharedGates[localGate] = value.x;
+      sharedGates[localGate + 1u] = value.y;
+      sharedGates[localGate + 2u] = value.z;
+      sharedGates[localGate + 3u] = value.w;
     }
     workgroupBarrier();
     for (var index = lane; index < params.hiddenSize; index += 256u) {
-      let base = time * params.gateSize;
-      let inputGate = sigmoid(gates[base + index]);
-      let outputGate = sigmoid(gates[base + params.hiddenSize + index]);
-      let forgetGate = sigmoid(gates[base + 2u * params.hiddenSize + index]);
-      let cellGate = stableTanh(gates[base + 3u * params.hiddenSize + index]);
-      let previousCell = select(cell[index], 0.0, time == 0u);
+      let inputGate = sigmoid(sharedGates[index]);
+      let outputGate = sigmoid(sharedGates[params.hiddenSize + index]);
+      let forgetGate = sigmoid(sharedGates[2u * params.hiddenSize + index]);
+      let cellGate = stableTanh(sharedGates[3u * params.hiddenSize + index]);
+      let previousCell = select(sharedCell[index], 0.0, time == 0u);
       let nextCell = forgetGate * previousCell + inputGate * cellGate;
       let nextHidden = outputGate * stableTanh(nextCell);
-      cell[index] = nextCell;
-      hidden[index] = nextHidden;
+      sharedCell[index] = nextCell;
+      sharedHidden[index] = nextHidden;
       outputValues[time * params.hiddenSize + index] = nextHidden;
     }
     workgroupBarrier();
+  }
+  for (var index = lane; index < params.hiddenSize; index += 256u) {
+    hidden[index] = sharedHidden[index];
+    cell[index] = sharedCell[index];
   }
 }
 `;

@@ -183,6 +183,12 @@ export async function createWebGpuEcdcDecoder({
         ) {
           throw new Error("This stream was written with a different LM extension file.");
         }
+      } else if (
+        typeof module.stableHashHex === "function" &&
+        ecdcMetadata.lmh &&
+        module.stableHashHex(weights) !== ecdcMetadata.lmh
+      ) {
+        throw new Error("This stream was written with different q8 LM weights.");
       }
       const audioLength = audioLengthFromMetadata(ecdcMetadata);
       const containerMs = performance.now() - containerStarted;

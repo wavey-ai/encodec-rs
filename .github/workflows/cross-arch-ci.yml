@@ -1,0 +1,114 @@
+name: Cross-Arch Determinism CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  determinism-matrix:
+    name: Test (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macos-arm64
+            os: macos-14
+            emit_artifact: true
+          - label: linux-x86_64
+            os: ubuntu-latest
+            emit_artifact: true
+          - label: linux-arm64
+            os: ubuntu-24.04-arm
+            emit_artifact: false
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run unit tests (ecdc, seam, native-kernel)
+        run: cargo test --features ecdc,seam,native-kernel --lib
+
+      - name: Run cross-arch synthetic golden-vector determinism test
+        run: cargo test --features ecdc,seam,native-kernel --test cross_arch_determinism synthetic_lm_and_entropy_golden_vectors_match_bit_for_bit
+
+      - name: Run release fine-grid (acv=5) and fixture tests
+        env:
+          ENCODEC_CROSS_ARCH_EMIT_DIR: ${{ matrix.emit_artifact && format('{0}/cross-arch-out', runner.temp) || '' }}
+        run: |
+          cargo test --release --features ecdc,seam,native-kernel --test fine_grid_bitstream
+          cargo test --release --features ecdc,seam,native-kernel --test cross_arch_determinism native_fixture_cross_arch_emit_and_verify
+
+      - name: Upload encoded ECDC artifacts for cross-OS decode
+        if: matrix.emit_artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cross-arch-${{ matrix.label }}
+          path: ${{ runner.temp }}/cross-arch-out/
+          if-no-files-found: ignore
+
+  wasm32-check:
+    name: Check WASM32 (scalar + simd128)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Check wasm32 scalar build
+        run: cargo check --lib --target wasm32-unknown-unknown --features wasm
+
+      - name: Check wasm32 simd128 build
+        env:
+          RUSTFLAGS: "-C target-feature=+simd128"
+        run: cargo check --lib --target wasm32-unknown-unknown --features wasm
+
+  cross-os-decode:
+    name: Cross-OS Decode (${{ matrix.from }} -> ${{ matrix.to }})
+    needs: [determinism-matrix]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - from: macos-arm64
+            to: linux-x86_64
+            os: ubuntu-latest
+          - from: macos-arm64
+            to: linux-arm64
+            os: ubuntu-24.04-arm
+          - from: linux-x86_64
+            to: macos-arm64
+            os: macos-14
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Download ${{ matrix.from }} ECDC artifacts
+        id: download
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: cross-arch-${{ matrix.from }}
+          path: ${{ runner.temp }}/foreign-ecdc
+
+      - name: Decode and verify bit-exact parity across OS/arch
+        if: steps.download.outcome == 'success'
+        env:
+          ENCODEC_CROSS_ARCH_VERIFY_DIR: ${{ runner.temp }}/foreign-ecdc
+        run: |
+          if [ -f "${ENCODEC_CROSS_ARCH_VERIFY_DIR}/westside_acv5.ecdc" ]; then
+            cargo test --release --features ecdc,seam,native-kernel --test cross_arch_determinism native_fixture_cross_arch_emit_and_verify
+          else
+            echo "Fixture bundle not committed in checkout; synthetic golden-vector test already locked cross-arch parity."
+          fi

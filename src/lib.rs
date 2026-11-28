@@ -13,6 +13,8 @@ pub mod entropy;
 #[cfg(feature = "ecdc")]
 pub mod format;
 #[cfg(feature = "ecdc")]
+mod fp_env;
+#[cfg(feature = "ecdc")]
 mod frame_coding;
 #[cfg(feature = "ecdc")]
 pub mod lm_extension;

@@ -823,12 +823,12 @@ impl NativeEncodecDecoder {
     fn run_post_conv(
         &mut self,
         index: usize,
-        input: *const f32,
+        input: *mut f32,
         output: *mut f32,
         apply_elu: bool,
     ) -> Result<()> {
         let layer = self.metadata.post.conv_layers[index].clone();
-        let mut convolution_input = input;
+        let mut convolution_input: *const f32 = input;
         unsafe {
             if layer.padding_left != 0 || layer.padding_right != 0 {
                 let status = if apply_elu {
@@ -855,7 +855,7 @@ impl NativeEncodecDecoder {
             } else if apply_elu {
                 check(
                     elu_nhwc_in_place(
-                        input as *mut f32,
+                        input,
                         (layer.input_time * layer.input_channels) as c_int,
                     ),
                     "post ELU",
@@ -956,7 +956,7 @@ impl NativeEncodecDecoder {
             let reduced = self.post_reduced.as_mut_ptr();
             self.run_post_conv(block[0], cropped, shortcut, false)?;
             self.run_post_conv(block[1], cropped, reduced, true)?;
-            self.run_post_conv(block[2], self.post_reduced.as_ptr(), raw, true)?;
+            self.run_post_conv(block[2], reduced, raw, true)?;
             unsafe {
                 check(
                     add_elu_nhwc_in_place(
@@ -1255,7 +1255,7 @@ impl NativeEncodecEncoder {
     fn run_layer(
         &mut self,
         index: usize,
-        input: *const f32,
+        input: *mut f32,
         output: *mut f32,
         apply_elu: bool,
     ) -> Result<()> {
@@ -1273,7 +1273,7 @@ impl NativeEncodecEncoder {
                 layer.stride,
             )
         };
-        let mut convolution_input = input;
+        let mut convolution_input: *const f32 = input;
         unsafe {
             if padding_left != 0 || padding_right != 0 {
                 let status = if apply_elu {
@@ -1299,7 +1299,7 @@ impl NativeEncodecEncoder {
                 convolution_input = self.padded.as_ptr();
             } else if apply_elu {
                 check(
-                    elu_nhwc_in_place(input as *mut f32, (input_time * input_channels) as c_int),
+                    elu_nhwc_in_place(input, (input_time * input_channels) as c_int),
                     "encoder ELU",
                 )?;
             }
@@ -1389,7 +1389,7 @@ impl NativeEncodecEncoder {
         };
 
         {
-            let input = self.normalized.as_ptr();
+            let input = self.normalized.as_mut_ptr();
             let output = self.activations[0].as_mut_ptr();
             self.run_layer(0, input, output, false)?;
         }
@@ -1403,12 +1403,12 @@ impl NativeEncodecEncoder {
             let shortcut = unused_activation(&[current]);
             let main = unused_activation(&[current, shortcut]);
             {
-                let input = self.activations[current].as_ptr();
+                let input = self.activations[current].as_mut_ptr();
                 let output = self.activations[shortcut].as_mut_ptr();
                 self.run_layer(shortcut_layer, input, output, false)?;
             }
             {
-                let input = self.activations[current].as_ptr();
+                let input = self.activations[current].as_mut_ptr();
                 let output = self.activations[main].as_mut_ptr();
                 self.run_layer(first_main, input, output, true)?;
             }
@@ -1422,7 +1422,7 @@ impl NativeEncodecEncoder {
                 )?;
             }
             {
-                let input = self.activations[main].as_ptr();
+                let input = self.activations[main].as_mut_ptr();
                 let output = self.activations[current].as_mut_ptr();
                 self.run_layer(second_main, input, output, false)?;
             }
@@ -1437,7 +1437,7 @@ impl NativeEncodecEncoder {
                 )?;
             }
             {
-                let input = self.activations[current].as_ptr();
+                let input = self.activations[current].as_mut_ptr();
                 let output = self.activations[shortcut].as_mut_ptr();
                 self.run_layer(downsample, input, output, true)?;
             }
@@ -1469,7 +1469,7 @@ impl NativeEncodecEncoder {
             )?;
         }
         {
-            let input = self.activations[second_output].as_ptr();
+            let input = self.activations[second_output].as_mut_ptr();
             let output = self.activations[first_output].as_mut_ptr();
             self.run_layer(17, input, output, true)?;
         }
@@ -1578,8 +1578,8 @@ impl FrameCodec for NativeFrameCodec {
             .as_mut()
             .context("the native kernel codec has no encoder loaded")?;
         let slice = audio
-            .as_slice_memory_order()
-            .context("encoder audio is not contiguous")?;
+            .as_slice()
+            .context("encoder audio is not C-contiguous")?;
         let mut codes = Vec::with_capacity(batch * self.bundle.num_codebooks * self.bundle.frame_length);
         let mut scales = Vec::with_capacity(batch);
         for item in 0..batch {
@@ -1613,11 +1613,11 @@ impl FrameCodec for NativeFrameCodec {
             );
         }
         let code_slice = codes
-            .as_slice_memory_order()
-            .context("decoder codes are not contiguous")?;
+            .as_slice()
+            .context("decoder codes are not C-contiguous")?;
         let scale_slice = scale
-            .as_slice_memory_order()
-            .context("decoder scales are not contiguous")?;
+            .as_slice()
+            .context("decoder scales are not C-contiguous")?;
         let samples = self.bundle.channels * self.bundle.segment_samples;
         let mut audio = Vec::with_capacity(batch * samples);
         for item in 0..batch {

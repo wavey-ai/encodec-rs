@@ -1,6 +1,8 @@
 use anyhow::{bail, Result};
+use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 
+use crate::fp_env::Ieee754Guard;
 use crate::metadata::FrameBundleMetadata;
 
 const MAGIC: &[u8; 8] = b"ELMQ0001";
@@ -272,6 +274,9 @@ impl QuantizedLmWeights {
             bail!("LM extension was built for a different q8 weight file");
         }
         let base_sha256: [u8; 32] = reader.read_bytes(32)?.try_into().expect("slice length");
+        if Sha256::digest(base).as_slice() != base_sha256 {
+            bail!("LM extension SHA-256 does not match the q8 weight file");
+        }
 
         for layer in &mut weights.layer_weights {
             reader.read_residual_plane(&mut layer.in_proj_weight)?;
@@ -526,6 +531,7 @@ impl QuantizedLm {
     /// as an LM layer: integer table rows summed in order, quantized to
     /// `i16`, and multiplied by an `i8` matrix with integer accumulation.
     pub fn same_frame_term(&mut self, codebook: usize, lower_symbols: &[usize]) -> Result<&[f32]> {
+        let _fp_guard = Ieee754Guard::enter();
         let Some(same_frame) = self
             .weights
             .extension
@@ -647,6 +653,7 @@ impl QuantizedLm {
         state: &mut QuantizedLmState,
         input_symbols: &[usize],
     ) -> Result<&'a [f32]> {
+        let _fp_guard = Ieee754Guard::enter();
         let dim = self.weights.dim;
         let codebooks = input_symbols.len();
         self.weights.validate_for_codebooks(codebooks)?;
@@ -718,6 +725,7 @@ impl QuantizedLm {
         derived_state: &mut QuantizedLmState,
         derived_symbols: &[usize],
     ) -> Result<(&'a [f32], &'a [f32])> {
+        let _fp_guard = Ieee754Guard::enter();
         let dim = self.weights.dim;
         let primary_codebooks = primary_symbols.len();
         let derived_codebooks = derived_symbols.len();
@@ -1784,7 +1792,7 @@ fn quantize_input_i16(input: &[f32], out: &mut Vec<i16>) -> f32 {
     let scale = max_abs / i16::MAX as f32;
     let inv = 1.0 / scale;
     for (dst, src) in out.iter_mut().zip(input.iter().copied()) {
-        *dst = (src * inv).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        *dst = libm::roundf(src * inv).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
     }
     scale
 }

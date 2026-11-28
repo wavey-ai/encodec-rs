@@ -15,7 +15,8 @@ use crate::format::{
     FINE_GRID_LM_BITSTREAM_VERSION, QUANTIZED_LM_BITSTREAM_VERSION,
 };
 use crate::frame_coding::{
-    encode_frame_step, load_lm_weights, push_conditioned_frame, FrameCodingScratch,
+    encode_frame_step, finish_chunk_payload, load_lm_weights, push_conditioned_frame,
+    FrameCodingScratch,
 };
 use crate::metadata::FrameBundleMetadata;
 use crate::quantized_lm::{QuantizedLm, QuantizedLmState, EXTENSION_MAGIC};
@@ -730,7 +731,7 @@ impl QuantizedLmChunkEncoder {
 
     pub fn finish(&mut self) -> Vec<u8> {
         let mut out = std::mem::take(&mut self.prefix);
-        out.extend_from_slice(&self.encoder.finish());
+        finish_chunk_payload(&mut self.encoder, self.parameters.ending, &mut out);
         out
     }
 }
@@ -985,15 +986,29 @@ impl QuantizedLmPairedChunkEncoder {
     }
 
     pub fn finish(&mut self) -> Result<JsValue, JsValue> {
-        let mut primary = std::mem::take(&mut self.primary_prefix);
-        primary.extend_from_slice(&self.primary_encoder.finish());
-        let mut derived = std::mem::take(&mut self.derived_prefix);
-        derived.extend_from_slice(&self.derived_encoder.finish());
+        let (primary, derived) = self.finish_payloads();
         to_js_value(&PairedLmPayloads { primary, derived })
     }
 }
 
 impl QuantizedLmPairedChunkEncoder {
+    /// Ends both streams and returns the `(primary, derived)` payloads.
+    fn finish_payloads(&mut self) -> (Vec<u8>, Vec<u8>) {
+        let mut primary = std::mem::take(&mut self.primary_prefix);
+        finish_chunk_payload(
+            &mut self.primary_encoder,
+            self.primary_parameters.ending,
+            &mut primary,
+        );
+        let mut derived = std::mem::take(&mut self.derived_prefix);
+        finish_chunk_payload(
+            &mut self.derived_encoder,
+            self.derived_parameters.ending,
+            &mut derived,
+        );
+        (primary, derived)
+    }
+
     /// Makes this frame's symbols the LM input of the next step.
     fn advance_inputs(&mut self, primary_symbols: &[usize]) {
         for (dst, symbol) in self
@@ -1607,11 +1622,8 @@ mod tests {
             for frame in &frames {
                 paired.push(frame).unwrap();
             }
-            // `finish` returns a JavaScript value; assemble the bytes here.
-            let mut paired_primary = std::mem::take(&mut paired.primary_prefix);
-            paired_primary.extend_from_slice(&paired.primary_encoder.finish());
-            let mut paired_derived = std::mem::take(&mut paired.derived_prefix);
-            paired_derived.extend_from_slice(&paired.derived_encoder.finish());
+            // `finish` wraps these payloads in a JavaScript value.
+            let (paired_primary, paired_derived) = paired.finish_payloads();
 
             assert_eq!(paired_primary, single(&primary, codebooks), "acv={version}");
             assert_eq!(
