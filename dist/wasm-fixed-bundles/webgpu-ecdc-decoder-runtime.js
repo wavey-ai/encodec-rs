@@ -25,14 +25,57 @@ function audioLengthFromMetadata(metadata) {
   return value;
 }
 
-function decodeLmChunk(module, bundleJson, weights, metadata, chunk) {
+// The entropy version of a stream, from its header. A chunk carries no
+// version of its own, so every chunk decoder is told the header's `acv`.
+function bitstreamVersionFromMetadata(metadata) {
+  const value = Number(metadata.acv ?? metadata.bitstream_version ?? 2);
+  if (!Number.isInteger(value) || value < 0 || value > 255) {
+    throw new Error("ECDC metadata has an invalid bitstream version");
+  }
+  return value;
+}
+
+function decodeLmChunk(
+  module,
+  bundleJson,
+  weights,
+  extension,
+  metadata,
+  chunk,
+  bitstreamVersion,
+  session = null,
+) {
+  const payload = normalizeBytes(chunk.payload, "ECDC chunk payload");
+  const codes = new Uint16Array(metadata.num_codebooks * metadata.frame_length);
+  if (session) {
+    const pulled = session.decodeChunkCodes(payload, chunk.frameLength);
+    const activeCodes = pulled instanceof Uint16Array
+      ? pulled
+      : Uint16Array.from(pulled);
+    for (let codebook = 0; codebook < metadata.num_codebooks; codebook += 1) {
+      const sourceOffset = codebook * chunk.frameLength;
+      const targetOffset = codebook * metadata.frame_length;
+      codes.set(
+        activeCodes.subarray(sourceOffset, sourceOffset + chunk.frameLength),
+        targetOffset,
+      );
+    }
+    return {
+      offset: chunk.offset,
+      samples: chunk.samples,
+      frameLength: chunk.frameLength,
+      scale: session.lastScale(),
+      codes,
+    };
+  }
   const decoder = new module.QuantizedLmChunkDecoder(
     bundleJson,
     weights,
-    normalizeBytes(chunk.payload, "ECDC chunk payload"),
+    payload,
+    bitstreamVersion,
+    extension ?? undefined,
   );
   try {
-    const codes = new Uint16Array(metadata.num_codebooks * metadata.frame_length);
     if (typeof decoder.pullAll === "function") {
       const pulled = decoder.pullAll(chunk.frameLength);
       const activeCodes = pulled instanceof Uint16Array
@@ -110,6 +153,9 @@ export async function createWebGpuEcdcDecoder({
   encodecModule,
   bundleJson,
   lmWeights,
+  // The bundle's `lm_extension_weight_model` file. Without it the decoder
+  // reads acv=2 streams only.
+  lmExtension = null,
   assetRoot,
   fetchImpl = globalThis.fetch.bind(globalThis),
   gpuContext = null,
@@ -120,13 +166,30 @@ export async function createWebGpuEcdcDecoder({
   requiredFunction(module.QuantizedLmChunkDecoder, "QuantizedLmChunkDecoder");
   const metadata = JSON.parse(bundleJson);
   const weights = normalizeBytes(lmWeights, "lmWeights");
+  const extension = lmExtension ? normalizeBytes(lmExtension, "lmExtension") : null;
   const neural = await createWebGpuDecoder({
     assetRoot,
     bundleMetadata: metadata,
     fetchImpl,
     gpuContext,
   });
+  const lmSessions = new Map();
   let released = false;
+
+  function getLmSession(bitstreamVersion) {
+    if (typeof module.QuantizedLmSession !== "function") return null;
+    let session = lmSessions.get(bitstreamVersion);
+    if (!session) {
+      session = new module.QuantizedLmSession(
+        bundleJson,
+        weights,
+        bitstreamVersion,
+        bitstreamVersion === 5 ? (extension ?? undefined) : undefined,
+      );
+      lmSessions.set(bitstreamVersion, session);
+    }
+    return session;
+  }
 
   return Object.freeze({
     adapter: neural.adapter,
@@ -142,8 +205,30 @@ export async function createWebGpuEcdcDecoder({
       if (released) throw new Error("WebGPU ECDC decoder is released");
       const payload = normalizeBytes(ecdcPayload, "ecdcPayload");
       const containerStarted = performance.now();
-      const parsed = module.lmEcdcDecodeChunks(bundleJson, payload);
+      const parsed = module.lmEcdcDecodeChunks(bundleJson, payload, true);
       const ecdcMetadata = module.ecdcMetadata(payload);
+      const bitstreamVersion = bitstreamVersionFromMetadata(ecdcMetadata);
+      if (bitstreamVersion === 5) {
+        if (!extension) {
+          throw new Error(
+            "This stream is acv=5 and needs the bundle's lm_extension_weight_model file (lmExtension).",
+          );
+        }
+        // `lmh` names the exact extension the stream was written with.
+        if (
+          typeof module.stableHashHex === "function" &&
+          ecdcMetadata.lmh &&
+          module.stableHashHex(extension) !== ecdcMetadata.lmh
+        ) {
+          throw new Error("This stream was written with a different LM extension file.");
+        }
+      } else if (
+        typeof module.stableHashHex === "function" &&
+        ecdcMetadata.lmh &&
+        module.stableHashHex(weights) !== ecdcMetadata.lmh
+      ) {
+        throw new Error("This stream was written with different q8 LM weights.");
+      }
       const audioLength = audioLengthFromMetadata(ecdcMetadata);
       const containerMs = performance.now() - containerStarted;
       const audio = collectAudio
@@ -156,10 +241,20 @@ export async function createWebGpuEcdcDecoder({
       let firstChunkMs = null;
       const pipelineStarted = performance.now();
 
+      const lmSession = getLmSession(bitstreamVersion);
       for (let index = 0; index < parsed.chunks.length; index += 1) {
         const chunk = parsed.chunks[index];
         const entropyStarted = performance.now();
-        const frame = decodeLmChunk(module, bundleJson, weights, metadata, chunk);
+        const frame = decodeLmChunk(
+          module,
+          bundleJson,
+          weights,
+          extension,
+          metadata,
+          chunk,
+          bitstreamVersion,
+          lmSession,
+        );
         const chunkEntropyMs = performance.now() - entropyStarted;
         entropyMs += chunkEntropyMs;
 
@@ -217,6 +312,10 @@ export async function createWebGpuEcdcDecoder({
     release() {
       if (released) return;
       released = true;
+      for (const session of lmSessions.values()) {
+        session.free();
+      }
+      lmSessions.clear();
       neural.release();
     },
   });

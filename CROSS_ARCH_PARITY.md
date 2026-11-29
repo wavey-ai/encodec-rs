@@ -72,21 +72,24 @@ Timings above were collected on active hosts without CPU pinning (single-chunk
 CLI encode and scalar x86-64 LM baseline) and include process startup and bundle
 loading.
 
-### Post-optimisation & RDO cross-arch verification (AVX2 + chunk-parallel LM)
+### Post-optimisation & RDO cross-arch verification (AVX2 + parallel neural/LM)
 
 After adding runtime-detected x86-64 AVX2 q8 LM kernels (`src/quantized_lm.rs`),
-chunk-parallel `Arc<QuantizedLmWeights>` execution (`src/ecdc.rs`, `src/rdo.rs`),
-batched CLI encoding, and encoder-side RDO beam search (`--rdo-lambda`,
-`--rvq-beam`), re-verified on 2026-11-29 between Apple Silicon macOS ARM64 and
-Linode Arch Linux x86-64 (`westside_4s_48khz_stereo.wav`, `acv=5`):
+chunk-parallel native C neural encode/decode (`src/native_kernel.rs`),
+encoder-only cold-start loading, GPU/CPU-pipelined LM encoding (`src/ecdc.rs`),
+and encoder-side RDO beam search (`--rdo-preset`, `--rdo-lambda`, `--rvq-beam`),
+re-verified on 2026-11-29 between Apple Silicon macOS ARM64 and Linode Arch
+Linux x86-64 (`westside_4s_48khz_stereo.wav`, `acv=5`):
 
-| Profile & mode | Bytes | ECDC SHA-256 (macOS == Linux) | Decoded WAV SHA-256 (macOS == Linux) | macOS enc / dec | Linux x86-64 enc / dec |
-|---|---:|---|---|---:|---:|
-| `12kbps` greedy | 4,299 | `c8e56130dafaad0cc04e30d6ccbbd56f756f75f32c878e5e81fa364485872839` | `7a195ca6b27096e7b3332def7f8f6b68695f36a6c7211680238188bf7911f7d1` | 0.81 s / 0.69 s | 1.89 s / 1.66 s |
-| `24kbps` greedy | 9,322 | `47f3603dde1c639fe3db9d96b139786fbad1f531e052ff5eb38da0abd901572a` | `4f417a62f337d26384e0d3033e2dbd4db061234c6bcd9d5cbbf20005e27f1ed3` | 0.87 s / 0.79 s | 2.16 s / 1.83 s |
-| `12kbps` `--rvq-beam 4 --rdo-lambda 1.0` | 3,830 | `08a34c14473d60c1988975947e1ae890e1bee37b126795942c44576803adedbc` | `47173f4befce05d4e2981466d1366aa538cc40a109b7d68938c70c2554d76272` | 0.91 s / 0.69 s | 2.38 s / 1.68 s |
-| `12kbps` `--rvq-beam 8 --rdo-lambda 1.0` | 3,814 | `de6624064c0a1173f997bbff099b8b1c91d3eca8b8327f3e945c36b66d4e5d2d` | `ef60e496e8ca4f8b5b87bbc664f8321b904a7e9a645836cac192e2ee62107740` | 1.19 s / 0.69 s | 3.00 s / 1.65 s |
-| `24kbps` `--rvq-beam 4 --rdo-lambda 0.5` | 8,664 | `ca5dd0747db1f347d12fc9bb2d6ded86b7b2d6bfd7147ec7c892106030d6a1e7` | `486dc1dcc9f3163d73853a0734cf333aefc50537dfe8211ed2af472f663e4789` | 1.33 s / 0.76 s | 3.22 s / 1.80 s |
+| Profile & mode | Bytes | ECDC SHA-256 (macOS == Linux == 1T) | Decoded WAV SHA-256 (macOS == Linux) | Linux x86-64 enc / dec |
+|---|---:|---|---|---:|
+| `12kbps` greedy (auto) | 4,299 | `c8e56130dafaad0cc04e30d6ccbbd56f756f75f32c878e5e81fa364485872839` | `7a195ca6b27096e7b3332def7f8f6b68695f36a6c7211680238188bf7911f7d1` | **0.84 s / 0.79 s** |
+| `12kbps` greedy (`ENCODEC_RS_THREADS=1`) | 4,299 | `c8e56130dafaad0cc04e30d6ccbbd56f756f75f32c878e5e81fa364485872839` | `7a195ca6b27096e7b3332def7f8f6b68695f36a6c7211680238188bf7911f7d1` | **2.31 s / 2.04 s** |
+| `24kbps` greedy (auto) | 9,322 | `47f3603dde1c639fe3db9d96b139786fbad1f531e052ff5eb38da0abd901572a` | `4f417a62f337d26384e0d3033e2dbd4db061234c6bcd9d5cbbf20005e27f1ed3` | **1.06 s / 0.99 s** |
+| `12kbps` `--rdo-preset quality` (`b=4, λ=0.5`) | 4,024 | `9feaa9ddfc82efbf2c79bb9c6b8300b91050fa6673b26b01a346e7f6ad2382c4` | verified (`docs/listening-experiments/rdo-2026-11/`) | **1.44 s / 0.79 s** |
+| `12kbps` `--rvq-beam 4 --rdo-lambda 1.0` | 3,830 | `08a34c14473d60c1988975947e1ae890e1bee37b126795942c44576803adedbc` | `47173f4befce05d4e2981466d1366aa538cc40a109b7d68938c70c2554d76272` | **1.41 s / 0.82 s** |
+| `12kbps` `--rdo-preset balanced` (`b=8, λ=1.0`) | 3,814 | `de6624064c0a1173f997bbff099b8b1c91d3eca8b8327f3e945c36b66d4e5d2d` | `ef60e496e8ca4f8b5b87bbc664f8321b904a7e9a645836cac192e2ee62107740` | **1.96 s / 0.80 s** |
+| `24kbps` `--rdo-preset quality` (`b=4, λ=0.5`) | 8,664 | `ca5dd0747db1f347d12fc9bb2d6ded86b7b2d6bfd7147ec7c892106030d6a1e7` | `486dc1dcc9f3163d73853a0734cf333aefc50537dfe8211ed2af472f663e4789` | **2.20 s / 0.95 s** |
 
 ## Automated verification and CI
 
@@ -116,6 +119,6 @@ RUSTFLAGS="-C target-feature=+simd128" cargo check --lib --target wasm32-unknown
 
 ## Remaining work before making `acv=5` the default
 
-- Rebuild `dist/wasm-fixed-bundles/pkg` and the copied runtime JS scripts in
-  `dist/wasm-fixed-bundles/` so browser runtimes carry the `acv=5` bindings.
-- Run full browser qualification (Chrome/WebKit WASM + WebGPU) on `acv=5`.
+- Run full browser WebGPU qualification (Chrome/WebKit) on the refreshed
+  `dist/wasm-fixed-bundles/` package (`pkg` and runtime JS scripts are now
+  updated and verified for `acv=2`/`acv=5` parity under Node/V8 WASM SIMD128).

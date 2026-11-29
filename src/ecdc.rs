@@ -1,7 +1,7 @@
 use std::io::Cursor;
 use std::time::Instant;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use ndarray::{s, Array2, Array3, Array4, ArrayView3};
 
 use crate::arithmetic::{ArithmeticDecoder, ArithmeticEncoder, CdfScratch};
@@ -636,7 +636,7 @@ pub fn encode_ecdc_header_with_bitstream_version(
     )
 }
 
-fn encode_ecdc_header_from_bundle_with_options(
+pub(crate) fn encode_ecdc_header_from_bundle_with_options(
     bundle_meta: &FrameBundleMetadata,
     audio_length: usize,
     source: Option<&SourceAudioMetadata>,
@@ -892,6 +892,154 @@ fn encode_audio_to_ecdc_impl(
         )
     });
     let segment_offsets = segment_starts(shape[2], chunk_layout.stride);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if segment_offsets.len() > 1 {
+        lm_codec.prepare_bitstream_version(bitstream_version)?;
+        if let Some(weights_arc) = lm_codec.prepared_weights_arc() {
+            let neural_batch = frame_batch_size.max(1);
+            let lm_batch = neural_batch.max(lm_parallel_worker_count(segment_offsets.len()).min(8));
+            let lm_meta = lm_codec.metadata().clone();
+            let parameters = entropy_parameters(&lm_meta, bitstream_version)?;
+
+            struct PendingLmGroup {
+                codes: Array3<i64>,
+                scales: Array2<f32>,
+                frame_lengths: Vec<usize>,
+            }
+
+            let encode_neural_group =
+                |codec: &mut dyn FrameCodec, offsets: &[usize]| -> Result<PendingLmGroup> {
+                    let group_len = offsets.len();
+                    let codebooks = model_meta.num_codebooks;
+                    let mut all_frame_lengths = Vec::with_capacity(group_len);
+                    let mut encoded_frame_length: Option<usize> = None;
+                    let mut codes_flat: Vec<i64> = Vec::new();
+                    let mut scales_flat: Vec<f32> = Vec::with_capacity(group_len);
+
+                    for sub_offsets in offsets.chunks(neural_batch) {
+                        let (frame_lengths, batch) = encode_segment_batch(
+                            &audio,
+                            &model_meta,
+                            sub_offsets,
+                            chunk_layout,
+                            fixed_lm_frame_length,
+                        )?;
+                        let frame_started = profile_enabled.then(Instant::now);
+                        let (codes_full, scales) = codec.encode_frame(&batch)?;
+                        if let Some(frame_started) = frame_started {
+                            eprintln!(
+                                "encode_segment_batch segments={} frame_encode_ms={:.3}",
+                                frame_lengths.len(),
+                                (Instant::now() - frame_started).as_secs_f64() * 1000.0,
+                            );
+                        }
+                        validate_encoded_batch(
+                            &model_meta,
+                            &batch,
+                            &frame_lengths,
+                            &codes_full,
+                            &scales,
+                        )?;
+                        let step_len = codes_full.shape()[2];
+                        match encoded_frame_length {
+                            Some(expected) if expected != step_len => {
+                                bail!(
+                                    "inconsistent encoded frame length within batch: expected {expected}, got {step_len}"
+                                );
+                            }
+                            None => {
+                                encoded_frame_length = Some(step_len);
+                                codes_flat.reserve(group_len * codebooks * step_len);
+                            }
+                            _ => {}
+                        }
+                        if let Some(slice) = codes_full.as_slice() {
+                            codes_flat.extend_from_slice(slice);
+                        } else {
+                            codes_flat.extend(codes_full.iter().copied());
+                        }
+                        for row in 0..sub_offsets.len() {
+                            scales_flat.push(scales[[row, 0]]);
+                        }
+                        all_frame_lengths.extend_from_slice(&frame_lengths);
+                    }
+
+                    let step_len = encoded_frame_length.unwrap_or(model_meta.frame_length);
+                    let codes = Array3::from_shape_vec((group_len, codebooks, step_len), codes_flat)
+                        .context("failed to assemble neural code group")?;
+                    let scales = Array2::from_shape_vec((group_len, 1), scales_flat)
+                        .context("failed to assemble neural scale group")?;
+                    Ok(PendingLmGroup {
+                        codes,
+                        scales,
+                        frame_lengths: all_frame_lengths,
+                    })
+                };
+
+            let mut pending: Option<PendingLmGroup> = None;
+            for (batch_index, group_offsets) in segment_offsets.chunks(lm_batch).enumerate() {
+                let next_group = if let Some(prev) = pending.take() {
+                    let (lm_result, neural_result) = std::thread::scope(|scope| {
+                        let weights_ref = &weights_arc;
+                        let meta_ref = &lm_meta;
+                        let lm_handle = scope.spawn(move || {
+                            encode_lm_chunks_parallel(
+                                weights_ref,
+                                meta_ref,
+                                &prev.codes,
+                                &prev.scales,
+                                &prev.frame_lengths,
+                                parameters,
+                                1.0,
+                            )
+                        });
+                        let neural = encode_neural_group(codec, group_offsets);
+                        let lm = lm_handle
+                            .join()
+                            .map_err(|_| anyhow::anyhow!("parallel LM encode thread panicked"))
+                            .and_then(|res| res);
+                        (lm, neural)
+                    });
+                    for payload in lm_result? {
+                        let mut encoded_chunk = Vec::new();
+                        write_chunk(&mut encoded_chunk, &payload, chunk_crc)?;
+                        emit(&encoded_chunk)?;
+                    }
+                    neural_result?
+                } else {
+                    encode_neural_group(codec, group_offsets)?
+                };
+                if profile_enabled {
+                    eprintln!(
+                        "encode_segment_batch batch={} segments={}",
+                        batch_index,
+                        next_group.frame_lengths.len(),
+                    );
+                }
+                pending = Some(next_group);
+            }
+
+            if let Some(last) = pending {
+                let payloads = encode_lm_chunks_parallel(
+                    &weights_arc,
+                    &lm_meta,
+                    &last.codes,
+                    &last.scales,
+                    &last.frame_lengths,
+                    parameters,
+                    1.0,
+                )?;
+                for payload in payloads {
+                    let mut encoded_chunk = Vec::new();
+                    write_chunk(&mut encoded_chunk, &payload, chunk_crc)?;
+                    emit(&encoded_chunk)?;
+                }
+            }
+            return Ok(());
+        }
+    }
+
     let mut entropy_scratch = LmEntropyScratch::default();
     for (batch_index, offsets) in segment_offsets.chunks(frame_batch_size.max(1)).enumerate() {
         let (frame_lengths, batch) = encode_segment_batch(
@@ -1588,7 +1736,9 @@ fn lm_parallel_worker_count(jobs: usize) -> usize {
     if jobs <= 1 {
         return 1;
     }
-    if let Ok(value) = std::env::var("ENCODEC_RS_LM_THREADS") {
+    if let Ok(value) = std::env::var("ENCODEC_RS_LM_THREADS")
+        .or_else(|_| std::env::var("ENCODEC_RS_THREADS"))
+    {
         if let Ok(parsed) = value.parse::<usize>() {
             return parsed.clamp(1, jobs);
         }

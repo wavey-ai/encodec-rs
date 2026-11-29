@@ -32,6 +32,18 @@ typedef int (*EncodecRsMlxDecodeFrameFn)(
     size_t audio_len
 );
 
+typedef int (*EncodecRsMlxEncodeLatentsFn)(
+    void *user_data,
+    const float *audio,
+    size_t batch,
+    size_t channels,
+    size_t samples,
+    float *latents_out,
+    size_t latents_len,
+    float *scales_out,
+    size_t scales_len
+);
+
 typedef struct EncodecRsMlxFrameCallbacks {
     void *user_data;
     EncodecRsMlxEncodeFrameFn encode_frame;
@@ -87,6 +99,23 @@ EncodecRsMlxByteResult encodec_rs_mlx_encode_ecdc_interleaved(
     double chunk_ms,
     bool has_chunk_ms,
     EncodecRsMlxFrameCallbacks callbacks
+);
+
+EncodecRsMlxByteResult encodec_rs_mlx_encode_ecdc_rdo_interleaved(
+    const char *bundle_dir,
+    const float *audio,
+    size_t channels,
+    size_t samples,
+    size_t frame_batch_size,
+    float rdo_lambda,
+    size_t rvq_beam,
+    const float *rvq_embeddings,
+    size_t rvq_embeddings_len,
+    const float *rvq_norms,
+    size_t rvq_norms_len,
+    size_t rvq_dim,
+    void *user_data,
+    EncodecRsMlxEncodeLatentsFn encode_latents
 );
 
 EncodecRsMlxDualByteResult encodec_rs_mlx_encode_ecdc_interleaved_dual(

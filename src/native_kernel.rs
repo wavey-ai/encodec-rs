@@ -389,25 +389,54 @@ struct FinalConv {
     norm_bias: Vec<f32>,
 }
 
-/// A prepared native decoder for one bundle profile.
-pub struct NativeEncodecDecoder {
+fn neural_worker_count(jobs: usize) -> usize {
+    if jobs <= 1 {
+        return 1;
+    }
+    if let Ok(value) = std::env::var("ENCODEC_RS_NEURAL_THREADS")
+        .or_else(|_| std::env::var("ENCODEC_RS_THREADS"))
+    {
+        if let Ok(parsed) = value.parse::<usize>() {
+            return parsed.max(1).min(jobs);
+        }
+    }
+    let available = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1);
+    available.min(jobs).min(8).max(1)
+}
+
+struct DecoderWeights {
     metadata: DecoderMetadata,
     embeddings: Vec<f32>,
-    front_padded: Vec<f32>,
-    front_activation0: Vec<f32>,
-    front_activation1: Vec<f32>,
-    front_activation2: Vec<f32>,
     front_conv_packed: Vec<f32>,
     front_conv_bias: Vec<f32>,
     front_conv_norm_scale: Vec<f32>,
     front_conv_norm_bias: Vec<f32>,
-    lstm_hidden: Vec<f32>,
-    lstm_cell: Vec<f32>,
-    lstm_input_projection: Vec<f32>,
     lstm_layers: Vec<LstmLayer>,
     layers: Vec<TransposeLayer>,
     post_conv_layers: Vec<ConvLayer>,
     post_final: FinalConv,
+    front_padded_length: usize,
+    front_activation_length: usize,
+    hidden_size: usize,
+    frame_length: usize,
+    max_shortcut: usize,
+    max_reduced: usize,
+    max_padded: usize,
+    activation_length: usize,
+    planar_output_length: usize,
+    code_count: usize,
+}
+
+struct DecoderScratch {
+    front_padded: Vec<f32>,
+    front_activation0: Vec<f32>,
+    front_activation1: Vec<f32>,
+    front_activation2: Vec<f32>,
+    lstm_hidden: Vec<f32>,
+    lstm_cell: Vec<f32>,
+    lstm_input_projection: Vec<f32>,
     post_shortcut: Vec<f32>,
     post_reduced: Vec<f32>,
     post_padded: Vec<f32>,
@@ -415,6 +444,12 @@ pub struct NativeEncodecDecoder {
     post_out: Vec<f32>,
     planar_output: Vec<f32>,
     codes: Vec<u16>,
+}
+
+/// A prepared native decoder for one bundle profile.
+pub struct NativeEncodecDecoder {
+    weights: DecoderWeights,
+    scratch_pool: Vec<DecoderScratch>,
 }
 
 impl NativeEncodecDecoder {
@@ -653,49 +688,129 @@ impl NativeEncodecDecoder {
         let front_padded_length = front.conv.padded_input_time * front.conv.input_channels;
         let planar_output_length = final_conv.output_time * final_conv.output_channels;
 
-        Ok(Self {
+        let weights = DecoderWeights {
             metadata,
             embeddings,
-            front_padded: vec![0.0; front_padded_length],
-            front_activation0: vec![0.0; front_activation_length],
-            front_activation1: vec![0.0; front_activation_length],
-            front_activation2: vec![0.0; front_activation_length],
             front_conv_packed,
             front_conv_bias,
             front_conv_norm_scale,
             front_conv_norm_bias,
-            lstm_hidden: vec![0.0; hidden_size],
-            lstm_cell: vec![0.0; hidden_size],
-            lstm_input_projection: vec![0.0; frame_length * 4 * hidden_size],
             lstm_layers,
             layers,
             post_conv_layers,
             post_final,
-            post_shortcut: vec![0.0; max_shortcut],
-            post_reduced: vec![0.0; max_reduced],
-            post_padded: vec![0.0; max_padded],
-            post_in: vec![0.0; activation_length],
-            post_out: vec![0.0; activation_length],
-            planar_output: vec![0.0; planar_output_length],
-            codes: vec![0; code_count],
+            front_padded_length,
+            front_activation_length,
+            hidden_size,
+            frame_length,
+            max_shortcut,
+            max_reduced,
+            max_padded,
+            activation_length,
+            planar_output_length,
+            code_count,
+        };
+        let initial_scratch = weights.new_scratch();
+        Ok(Self {
+            weights,
+            scratch_pool: vec![initial_scratch],
         })
     }
 
     pub fn metadata(&self) -> &DecoderMetadata {
-        &self.metadata
+        &self.weights.metadata
     }
 
-    fn run_front(&mut self, codes: &[u16]) -> Result<()> {
+    /// Decodes one `[codebooks, frame_length]` frame into planar PCM.
+    pub fn decode_frame(&mut self, codes: &[u16], scale: f32) -> Result<Vec<f32>> {
+        if self.scratch_pool.is_empty() {
+            self.scratch_pool.push(self.weights.new_scratch());
+        }
+        self.weights
+            .decode_frame_with_scratch(&mut self.scratch_pool[0], codes, scale)
+    }
+
+    /// Decodes a batch of frames in parallel across CPU threads, reusing one
+    /// scratch arena per worker and sharing immutable packed weights.
+    pub fn decode_frames_parallel(&mut self, frames: &[(&[u16], f32)]) -> Result<Vec<Vec<f32>>> {
+        let count = frames.len();
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let workers = neural_worker_count(count);
+        if workers <= 1 {
+            let mut out = Vec::with_capacity(count);
+            for &(codes, scale) in frames {
+                out.push(self.decode_frame(codes, scale)?);
+            }
+            return Ok(out);
+        }
+        while self.scratch_pool.len() < workers {
+            self.scratch_pool.push(self.weights.new_scratch());
+        }
+        let weights = &self.weights;
+        let active_scratches = &mut self.scratch_pool[..workers];
+        let chunk_size = count.div_ceil(workers);
+        let mut results: Vec<Option<Vec<f32>>> = vec![None; count];
+        std::thread::scope(|scope| -> Result<()> {
+            let mut handles = Vec::with_capacity(workers);
+            for (scratch, (frame_chunk, out_chunk)) in active_scratches.iter_mut().zip(
+                frames
+                    .chunks(chunk_size)
+                    .zip(results.chunks_mut(chunk_size)),
+            ) {
+                handles.push(scope.spawn(move || -> Result<()> {
+                    for (&(codes, scale), slot) in frame_chunk.iter().zip(out_chunk.iter_mut()) {
+                        *slot = Some(weights.decode_frame_with_scratch(scratch, codes, scale)?);
+                    }
+                    Ok(())
+                }));
+            }
+            for handle in handles {
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("native decoder worker thread panicked"))??;
+            }
+            Ok(())
+        })?;
+        Ok(results
+            .into_iter()
+            .map(|slot| slot.expect("every decoded frame slot populated"))
+            .collect())
+    }
+}
+
+impl DecoderWeights {
+    fn new_scratch(&self) -> DecoderScratch {
+        DecoderScratch {
+            front_padded: vec![0.0; self.front_padded_length],
+            front_activation0: vec![0.0; self.front_activation_length],
+            front_activation1: vec![0.0; self.front_activation_length],
+            front_activation2: vec![0.0; self.front_activation_length],
+            lstm_hidden: vec![0.0; self.hidden_size],
+            lstm_cell: vec![0.0; self.hidden_size],
+            lstm_input_projection: vec![0.0; self.frame_length * 4 * self.hidden_size],
+            post_shortcut: vec![0.0; self.max_shortcut],
+            post_reduced: vec![0.0; self.max_reduced],
+            post_padded: vec![0.0; self.max_padded],
+            post_in: vec![0.0; self.activation_length],
+            post_out: vec![0.0; self.activation_length],
+            planar_output: vec![0.0; self.planar_output_length],
+            codes: vec![0; self.code_count],
+        }
+    }
+
+    fn run_front(&self, scratch: &mut DecoderScratch, codes: &[u16]) -> Result<()> {
         let frame_length = self.metadata.front.conv.input_time;
         let hidden_size = self.metadata.front.conv.output_channels;
-        if codes.len() != self.codes.len() {
+        if codes.len() != scratch.codes.len() {
             bail!(
                 "decoder frame has {} codes; expected {}",
                 codes.len(),
-                self.codes.len()
+                scratch.codes.len()
             );
         }
-        self.codes.copy_from_slice(codes);
+        scratch.codes.copy_from_slice(codes);
 
         {
             let conv = &self.metadata.front.conv;
@@ -703,9 +818,9 @@ impl NativeEncodecDecoder {
             unsafe {
                 check(
                     rvq_decode_codes_nhwc(
-                        self.codes.as_ptr(),
+                        scratch.codes.as_ptr(),
                         self.embeddings.as_ptr(),
-                        self.front_activation0.as_mut_ptr(),
+                        scratch.front_activation0.as_mut_ptr(),
                         frame_length as c_int,
                         rvq.dimension as c_int,
                         rvq.entries as c_int,
@@ -715,8 +830,8 @@ impl NativeEncodecDecoder {
                 )?;
                 check(
                     reflect_pad_nhwc(
-                        self.front_activation0.as_ptr(),
-                        self.front_padded.as_mut_ptr(),
+                        scratch.front_activation0.as_ptr(),
+                        scratch.front_padded.as_mut_ptr(),
                         frame_length as c_int,
                         conv.input_channels as c_int,
                         conv.padding_left as c_int,
@@ -726,10 +841,10 @@ impl NativeEncodecDecoder {
                 )?;
                 check(
                     conv1d_nhwc_simd_8x8(
-                        self.front_padded.as_ptr(),
+                        scratch.front_padded.as_ptr(),
                         self.front_conv_packed.as_ptr(),
                         self.front_conv_bias.as_ptr(),
-                        self.front_activation1.as_mut_ptr(),
+                        scratch.front_activation1.as_mut_ptr(),
                         conv.padded_input_time as c_int,
                         conv.input_channels as c_int,
                         conv.output_channels as c_int,
@@ -740,7 +855,7 @@ impl NativeEncodecDecoder {
                 )?;
                 check(
                     group_norm_nhwc_in_place(
-                        self.front_activation1.as_mut_ptr(),
+                        scratch.front_activation1.as_mut_ptr(),
                         self.front_conv_norm_scale.as_ptr(),
                         self.front_conv_norm_bias.as_ptr(),
                         frame_length as c_int,
@@ -751,8 +866,8 @@ impl NativeEncodecDecoder {
             }
         }
 
-        let activation1 = self.front_activation1.as_ptr();
-        let activation0 = self.front_activation0.as_mut_ptr();
+        let activation1 = scratch.front_activation1.as_ptr();
+        let activation0 = scratch.front_activation0.as_mut_ptr();
         {
             let layer = &self.lstm_layers[0];
             let (packed_input, packed_recurrent, bias) = (
@@ -768,9 +883,9 @@ impl NativeEncodecDecoder {
                         packed_recurrent,
                         bias,
                         activation0,
-                        self.lstm_hidden.as_mut_ptr(),
-                        self.lstm_cell.as_mut_ptr(),
-                        self.lstm_input_projection.as_mut_ptr(),
+                        scratch.lstm_hidden.as_mut_ptr(),
+                        scratch.lstm_cell.as_mut_ptr(),
+                        scratch.lstm_input_projection.as_mut_ptr(),
                         frame_length as c_int,
                         hidden_size as c_int,
                     ),
@@ -779,8 +894,8 @@ impl NativeEncodecDecoder {
             }
         }
 
-        let activation0 = self.front_activation0.as_ptr();
-        let activation2 = self.front_activation2.as_mut_ptr();
+        let activation0 = scratch.front_activation0.as_ptr();
+        let activation2 = scratch.front_activation2.as_mut_ptr();
         {
             let layer = &self.lstm_layers[1];
             let (packed_input, packed_recurrent, bias) = (
@@ -796,9 +911,9 @@ impl NativeEncodecDecoder {
                         packed_recurrent,
                         bias,
                         activation2,
-                        self.lstm_hidden.as_mut_ptr(),
-                        self.lstm_cell.as_mut_ptr(),
-                        self.lstm_input_projection.as_mut_ptr(),
+                        scratch.lstm_hidden.as_mut_ptr(),
+                        scratch.lstm_cell.as_mut_ptr(),
+                        scratch.lstm_input_projection.as_mut_ptr(),
                         frame_length as c_int,
                         hidden_size as c_int,
                     ),
@@ -810,8 +925,8 @@ impl NativeEncodecDecoder {
         unsafe {
             check(
                 add_elu_nhwc_in_place(
-                    self.front_activation2.as_mut_ptr(),
-                    self.front_activation1.as_ptr(),
+                    scratch.front_activation2.as_mut_ptr(),
+                    scratch.front_activation1.as_ptr(),
                     (frame_length * hidden_size) as c_int,
                 ),
                 "front output assembly",
@@ -821,20 +936,21 @@ impl NativeEncodecDecoder {
     }
 
     fn run_post_conv(
-        &mut self,
+        &self,
+        scratch: &mut DecoderScratch,
         index: usize,
         input: *mut f32,
         output: *mut f32,
         apply_elu: bool,
     ) -> Result<()> {
-        let layer = self.metadata.post.conv_layers[index].clone();
+        let layer = &self.metadata.post.conv_layers[index];
         let mut convolution_input: *const f32 = input;
         unsafe {
             if layer.padding_left != 0 || layer.padding_right != 0 {
                 let status = if apply_elu {
                     reflect_pad_elu_nhwc(
                         input,
-                        self.post_padded.as_mut_ptr(),
+                        scratch.post_padded.as_mut_ptr(),
                         layer.input_time as c_int,
                         layer.input_channels as c_int,
                         layer.padding_left as c_int,
@@ -843,7 +959,7 @@ impl NativeEncodecDecoder {
                 } else {
                     reflect_pad_nhwc(
                         input,
-                        self.post_padded.as_mut_ptr(),
+                        scratch.post_padded.as_mut_ptr(),
                         layer.input_time as c_int,
                         layer.input_channels as c_int,
                         layer.padding_left as c_int,
@@ -851,7 +967,7 @@ impl NativeEncodecDecoder {
                     )
                 };
                 check(status, "post padding")?;
-                convolution_input = self.post_padded.as_ptr();
+                convolution_input = scratch.post_padded.as_ptr();
             } else if apply_elu {
                 check(
                     elu_nhwc_in_place(
@@ -891,20 +1007,24 @@ impl NativeEncodecDecoder {
         Ok(())
     }
 
-    /// Decodes one `[codebooks, frame_length]` frame into planar PCM.
-    pub fn decode_frame(&mut self, codes: &[u16], scale: f32) -> Result<Vec<f32>> {
-        self.run_front(codes)?;
+    fn decode_frame_with_scratch(
+        &self,
+        scratch: &mut DecoderScratch,
+        codes: &[u16],
+        scale: f32,
+    ) -> Result<Vec<f32>> {
+        self.run_front(scratch, codes)?;
 
-        let post_out_address = self.post_out.as_ptr() as usize;
-        let mut current = self.front_activation2.as_mut_ptr();
+        let post_out_address = scratch.post_out.as_ptr() as usize;
+        let mut current = scratch.front_activation2.as_mut_ptr();
 
         for layer_index in 0..self.metadata.layers.len() {
-            let layer = self.metadata.layers[layer_index].clone();
+            let layer = &self.metadata.layers[layer_index];
             let current_address = current as usize;
             let (raw, cropped) = if current_address == post_out_address {
-                (self.post_in.as_mut_ptr(), self.post_out.as_mut_ptr())
+                (scratch.post_in.as_mut_ptr(), scratch.post_out.as_mut_ptr())
             } else {
-                (self.post_out.as_mut_ptr(), self.post_in.as_mut_ptr())
+                (scratch.post_out.as_mut_ptr(), scratch.post_in.as_mut_ptr())
             };
 
             let layer_state = &self.layers[layer_index];
@@ -952,16 +1072,16 @@ impl NativeEncodecDecoder {
             }
 
             let block = self.metadata.post.blocks[layer_index];
-            let shortcut = self.post_shortcut.as_mut_ptr();
-            let reduced = self.post_reduced.as_mut_ptr();
-            self.run_post_conv(block[0], cropped, shortcut, false)?;
-            self.run_post_conv(block[1], cropped, reduced, true)?;
-            self.run_post_conv(block[2], reduced, raw, true)?;
+            let shortcut = scratch.post_shortcut.as_mut_ptr();
+            let reduced = scratch.post_reduced.as_mut_ptr();
+            self.run_post_conv(scratch, block[0], cropped, shortcut, false)?;
+            self.run_post_conv(scratch, block[1], cropped, reduced, true)?;
+            self.run_post_conv(scratch, block[2], reduced, raw, true)?;
             unsafe {
                 check(
                     add_elu_nhwc_in_place(
                         raw,
-                        self.post_shortcut.as_ptr(),
+                        scratch.post_shortcut.as_ptr(),
                         (layer.cropped_output_time * layer.output_channels) as c_int,
                     ),
                     "residual add",
@@ -970,14 +1090,14 @@ impl NativeEncodecDecoder {
             current = raw;
         }
 
-        let final_conv = self.metadata.post.final_conv.clone();
-        let shortcut = self.post_shortcut.as_mut_ptr();
-        let reduced = self.post_reduced.as_mut_ptr();
+        let final_conv = &self.metadata.post.final_conv;
+        let shortcut = scratch.post_shortcut.as_mut_ptr();
+        let reduced = scratch.post_reduced.as_mut_ptr();
         unsafe {
             check(
                 reflect_pad_nhwc(
                     current,
-                    self.post_padded.as_mut_ptr(),
+                    scratch.post_padded.as_mut_ptr(),
                     final_conv.input_time as c_int,
                     final_conv.input_channels as c_int,
                     final_conv.padding_left as c_int,
@@ -987,7 +1107,7 @@ impl NativeEncodecDecoder {
             )?;
             check(
                 conv1d_nhwc_simd_8x8(
-                    self.post_padded.as_ptr(),
+                    scratch.post_padded.as_ptr(),
                     self.post_final.packed.as_ptr(),
                     self.post_final.bias.as_ptr(),
                     shortcut,
@@ -1001,7 +1121,7 @@ impl NativeEncodecDecoder {
             )?;
             check(
                 compact_nhwc_channels(
-                    self.post_shortcut.as_ptr(),
+                    scratch.post_shortcut.as_ptr(),
                     reduced,
                     final_conv.output_time as c_int,
                     final_conv.kernel_output_channels as c_int,
@@ -1021,8 +1141,8 @@ impl NativeEncodecDecoder {
             )?;
             check(
                 scale_nhwc_to_nct(
-                    self.post_reduced.as_ptr(),
-                    self.planar_output.as_mut_ptr(),
+                    scratch.post_reduced.as_ptr(),
+                    scratch.planar_output.as_mut_ptr(),
                     scale,
                     final_conv.output_time as c_int,
                     final_conv.output_channels as c_int,
@@ -1032,13 +1152,13 @@ impl NativeEncodecDecoder {
         }
 
         let samples = self.metadata.channels * self.metadata.segment_samples;
-        if self.planar_output.len() < samples {
+        if scratch.planar_output.len() < samples {
             bail!(
                 "native decoder produced {} planar samples; expected {samples}",
-                self.planar_output.len()
+                scratch.planar_output.len()
             );
         }
-        Ok(self.planar_output[..samples].to_vec())
+        Ok(scratch.planar_output[..samples].to_vec())
     }
 }
 
@@ -1107,11 +1227,23 @@ fn unused_activation(used: &[usize]) -> usize {
         .expect("three activation buffers cover every residual step")
 }
 
-/// A prepared native encoder for one bundle profile.
-pub struct NativeEncodecEncoder {
+struct EncoderWeights {
     metadata: EncoderMetadata,
     embeddings: Vec<f32>,
     norms: Vec<f32>,
+    conv_layers: Vec<EncoderConv>,
+    lstm_layers: Vec<EncoderLstm>,
+    audio_length: usize,
+    max_padded: usize,
+    max_activation: usize,
+    hidden_size: usize,
+    frame_length: usize,
+    gate_size: usize,
+    rvq_residual_length: usize,
+    rvq_code_count: usize,
+}
+
+struct EncoderScratch {
     audio: Vec<f32>,
     normalized: Vec<f32>,
     padded: Vec<f32>,
@@ -1121,8 +1253,12 @@ pub struct NativeEncodecEncoder {
     lstm_input_projection: Vec<f32>,
     rvq_residual: Vec<f32>,
     rvq_codes: Vec<i32>,
-    conv_layers: Vec<EncoderConv>,
-    lstm_layers: Vec<EncoderLstm>,
+}
+
+/// A prepared native encoder for one bundle profile.
+pub struct NativeEncodecEncoder {
+    weights: EncoderWeights,
+    scratch_pool: Vec<EncoderScratch>,
 }
 
 impl NativeEncodecEncoder {
@@ -1226,112 +1362,254 @@ impl NativeEncodecEncoder {
         let rvq_code_count = metadata.rvq.codebooks * frame_length;
         let rvq_residual_length = frame_length * metadata.rvq.dimension;
 
-        Ok(Self {
+        let weights = EncoderWeights {
             metadata,
             embeddings,
             norms,
-            audio: vec![0.0; audio_length],
-            normalized: vec![0.0; audio_length],
-            padded: vec![0.0; max_padded],
-            activations: [
-                vec![0.0; max_activation],
-                vec![0.0; max_activation],
-                vec![0.0; max_activation],
-            ],
-            lstm_hidden: vec![0.0; hidden_size],
-            lstm_cell: vec![0.0; hidden_size],
-            lstm_input_projection: vec![0.0; frame_length * gate_size],
-            rvq_residual: vec![0.0; rvq_residual_length],
-            rvq_codes: vec![0; rvq_code_count],
             conv_layers,
             lstm_layers,
+            audio_length,
+            max_padded,
+            max_activation,
+            hidden_size,
+            frame_length,
+            gate_size,
+            rvq_residual_length,
+            rvq_code_count,
+        };
+        let initial_scratch = weights.new_scratch();
+        Ok(Self {
+            weights,
+            scratch_pool: vec![initial_scratch],
         })
     }
 
     pub fn metadata(&self) -> &EncoderMetadata {
-        &self.metadata
+        &self.weights.metadata
+    }
+
+    pub fn rvq_embeddings(&self) -> &[f32] {
+        &self.weights.embeddings
+    }
+
+    pub fn rvq_norms(&self) -> &[f32] {
+        &self.weights.norms
+    }
+
+    pub fn rvq_geometry(&self) -> (usize, usize, usize) {
+        (
+            self.weights.metadata.rvq.codebooks,
+            self.weights.metadata.rvq.entries,
+            self.weights.metadata.rvq.dimension,
+        )
+    }
+
+    /// Encodes one planar `[channel][segment_samples]` model window up to the
+    /// pre-RVQ latent representation `[frame_length, rvq_dimension]`, returning
+    /// `(latents, scale)`.
+    pub fn encode_latents(&mut self, audio: &[f32]) -> Result<(Vec<f32>, f32)> {
+        if self.scratch_pool.is_empty() {
+            self.scratch_pool.push(self.weights.new_scratch());
+        }
+        self.weights
+            .encode_latents_with_scratch(&mut self.scratch_pool[0], audio)
+    }
+
+    /// Encodes a batch of windows up to pre-RVQ latents in parallel across CPU
+    /// threads, sharing immutable packed weights.
+    pub fn encode_latents_batch_parallel(
+        &mut self,
+        windows: &[&[f32]],
+    ) -> Result<Vec<(Vec<f32>, f32)>> {
+        let count = windows.len();
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let workers = neural_worker_count(count);
+        if workers <= 1 {
+            let mut out = Vec::with_capacity(count);
+            for &window in windows {
+                out.push(self.encode_latents(window)?);
+            }
+            return Ok(out);
+        }
+        while self.scratch_pool.len() < workers {
+            self.scratch_pool.push(self.weights.new_scratch());
+        }
+        let weights = &self.weights;
+        let active_scratches = &mut self.scratch_pool[..workers];
+        let chunk_size = count.div_ceil(workers);
+        let mut results: Vec<Option<(Vec<f32>, f32)>> = vec![None; count];
+        std::thread::scope(|scope| -> Result<()> {
+            let mut handles = Vec::with_capacity(workers);
+            for (scratch, (win_chunk, out_chunk)) in active_scratches.iter_mut().zip(
+                windows
+                    .chunks(chunk_size)
+                    .zip(results.chunks_mut(chunk_size)),
+            ) {
+                handles.push(scope.spawn(move || -> Result<()> {
+                    for (&window, slot) in win_chunk.iter().zip(out_chunk.iter_mut()) {
+                        *slot = Some(weights.encode_latents_with_scratch(scratch, window)?);
+                    }
+                    Ok(())
+                }));
+            }
+            for handle in handles {
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("native encoder worker thread panicked"))??;
+            }
+            Ok(())
+        })?;
+        Ok(results
+            .into_iter()
+            .map(|slot| slot.expect("every encoded latent slot populated"))
+            .collect())
+    }
+
+    /// Encodes one planar `[channel][segment_samples]` model window.
+    pub fn encode(&mut self, audio: &[f32]) -> Result<(Vec<u16>, f32)> {
+        if self.scratch_pool.is_empty() {
+            self.scratch_pool.push(self.weights.new_scratch());
+        }
+        self.weights
+            .encode_with_scratch(&mut self.scratch_pool[0], audio)
+    }
+
+    /// Encodes a batch of windows in parallel across CPU threads, reusing one
+    /// scratch arena per worker and sharing immutable packed weights.
+    pub fn encode_batch_parallel(&mut self, windows: &[&[f32]]) -> Result<Vec<(Vec<u16>, f32)>> {
+        let count = windows.len();
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let workers = neural_worker_count(count);
+        if workers <= 1 {
+            let mut out = Vec::with_capacity(count);
+            for &window in windows {
+                out.push(self.encode(window)?);
+            }
+            return Ok(out);
+        }
+        while self.scratch_pool.len() < workers {
+            self.scratch_pool.push(self.weights.new_scratch());
+        }
+        let weights = &self.weights;
+        let active_scratches = &mut self.scratch_pool[..workers];
+        let chunk_size = count.div_ceil(workers);
+        let mut results: Vec<Option<(Vec<u16>, f32)>> = vec![None; count];
+        std::thread::scope(|scope| -> Result<()> {
+            let mut handles = Vec::with_capacity(workers);
+            for (scratch, (win_chunk, out_chunk)) in active_scratches.iter_mut().zip(
+                windows
+                    .chunks(chunk_size)
+                    .zip(results.chunks_mut(chunk_size)),
+            ) {
+                handles.push(scope.spawn(move || -> Result<()> {
+                    for (&window, slot) in win_chunk.iter().zip(out_chunk.iter_mut()) {
+                        *slot = Some(weights.encode_with_scratch(scratch, window)?);
+                    }
+                    Ok(())
+                }));
+            }
+            for handle in handles {
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("native encoder worker thread panicked"))??;
+            }
+            Ok(())
+        })?;
+        Ok(results
+            .into_iter()
+            .map(|slot| slot.expect("every encoded frame slot populated"))
+            .collect())
+    }
+}
+
+impl EncoderWeights {
+    fn new_scratch(&self) -> EncoderScratch {
+        EncoderScratch {
+            audio: vec![0.0; self.audio_length],
+            normalized: vec![0.0; self.audio_length],
+            padded: vec![0.0; self.max_padded],
+            activations: [
+                vec![0.0; self.max_activation],
+                vec![0.0; self.max_activation],
+                vec![0.0; self.max_activation],
+            ],
+            lstm_hidden: vec![0.0; self.hidden_size],
+            lstm_cell: vec![0.0; self.hidden_size],
+            lstm_input_projection: vec![0.0; self.frame_length * self.gate_size],
+            rvq_residual: vec![0.0; self.rvq_residual_length],
+            rvq_codes: vec![0; self.rvq_code_count],
+        }
     }
 
     fn run_layer(
-        &mut self,
+        &self,
+        scratch: &mut EncoderScratch,
         index: usize,
         input: *mut f32,
         output: *mut f32,
         apply_elu: bool,
     ) -> Result<()> {
-        let (input_time, input_channels, padding_left, padding_right, padded_input_time, output_time, output_channels, kernel, stride) = {
-            let layer = &self.metadata.conv_layers[index];
-            (
-                layer.input_time,
-                layer.input_channels,
-                layer.padding_left,
-                layer.padding_right,
-                layer.padded_input_time,
-                layer.output_time,
-                layer.output_channels,
-                layer.kernel,
-                layer.stride,
-            )
-        };
+        let layer = &self.metadata.conv_layers[index];
         let mut convolution_input: *const f32 = input;
         unsafe {
-            if padding_left != 0 || padding_right != 0 {
+            if layer.padding_left != 0 || layer.padding_right != 0 {
                 let status = if apply_elu {
                     reflect_pad_elu_nhwc(
                         input,
-                        self.padded.as_mut_ptr(),
-                        input_time as c_int,
-                        input_channels as c_int,
-                        padding_left as c_int,
-                        padding_right as c_int,
+                        scratch.padded.as_mut_ptr(),
+                        layer.input_time as c_int,
+                        layer.input_channels as c_int,
+                        layer.padding_left as c_int,
+                        layer.padding_right as c_int,
                     )
                 } else {
                     reflect_pad_nhwc(
                         input,
-                        self.padded.as_mut_ptr(),
-                        input_time as c_int,
-                        input_channels as c_int,
-                        padding_left as c_int,
-                        padding_right as c_int,
+                        scratch.padded.as_mut_ptr(),
+                        layer.input_time as c_int,
+                        layer.input_channels as c_int,
+                        layer.padding_left as c_int,
+                        layer.padding_right as c_int,
                     )
                 };
                 check(status, "encoder padding")?;
-                convolution_input = self.padded.as_ptr();
+                convolution_input = scratch.padded.as_ptr();
             } else if apply_elu {
                 check(
-                    elu_nhwc_in_place(input, (input_time * input_channels) as c_int),
+                    elu_nhwc_in_place(
+                        input,
+                        (layer.input_time * layer.input_channels) as c_int,
+                    ),
                     "encoder ELU",
                 )?;
             }
 
             let layer_state = &self.conv_layers[index];
-            let (packed, bias, norm_scale, norm_bias) = (
-                layer_state.packed.as_ptr(),
-                layer_state.bias.as_ptr(),
-                layer_state.norm_scale.as_ptr(),
-                layer_state.norm_bias.as_ptr(),
-            );
             check(
                 conv1d_nhwc_simd_8x8(
                     convolution_input,
-                    packed,
-                    bias,
+                    layer_state.packed.as_ptr(),
+                    layer_state.bias.as_ptr(),
                     output,
-                    padded_input_time as c_int,
-                    input_channels as c_int,
-                    output_channels as c_int,
-                    kernel as c_int,
-                    stride as c_int,
+                    layer.padded_input_time as c_int,
+                    layer.input_channels as c_int,
+                    layer.output_channels as c_int,
+                    layer.kernel as c_int,
+                    layer.stride as c_int,
                 ),
                 "encoder convolution",
             )?;
             check(
                 group_norm_nhwc_in_place(
                     output,
-                    norm_scale,
-                    norm_bias,
-                    output_time as c_int,
-                    output_channels as c_int,
+                    layer_state.norm_scale.as_ptr(),
+                    layer_state.norm_bias.as_ptr(),
+                    layer.output_time as c_int,
+                    layer.output_channels as c_int,
                 ),
                 "encoder normalization",
             )?;
@@ -1339,26 +1617,27 @@ impl NativeEncodecEncoder {
         Ok(())
     }
 
-    fn run_lstm(&mut self, index: usize, input: *const f32, output: *mut f32) -> Result<()> {
+    fn run_lstm(
+        &self,
+        scratch: &mut EncoderScratch,
+        index: usize,
+        input: *const f32,
+        output: *mut f32,
+    ) -> Result<()> {
         let frame_length = self.metadata.frame_length;
         let hidden_size = self.metadata.lstm_layers[index].hidden_size;
         let layer = &self.lstm_layers[index];
-        let (packed_input, packed_recurrent, bias) = (
-            layer.packed_input.as_ptr(),
-            layer.packed_recurrent.as_ptr(),
-            layer.bias.as_ptr(),
-        );
         unsafe {
             check(
                 lstm_layer_simd_64(
                     input,
-                    packed_input,
-                    packed_recurrent,
-                    bias,
+                    layer.packed_input.as_ptr(),
+                    layer.packed_recurrent.as_ptr(),
+                    layer.bias.as_ptr(),
                     output,
-                    self.lstm_hidden.as_mut_ptr(),
-                    self.lstm_cell.as_mut_ptr(),
-                    self.lstm_input_projection.as_mut_ptr(),
+                    scratch.lstm_hidden.as_mut_ptr(),
+                    scratch.lstm_cell.as_mut_ptr(),
+                    scratch.lstm_input_projection.as_mut_ptr(),
                     frame_length as c_int,
                     hidden_size as c_int,
                 ),
@@ -1368,32 +1647,11 @@ impl NativeEncodecEncoder {
         Ok(())
     }
 
-    /// Encodes one planar `[channel][segment_samples]` model window up to the
-    /// pre-RVQ latent representation `[frame_length, rvq_dimension]`, returning
-    /// `(latents, scale)`.
-    pub fn encode_latents(&mut self, audio: &[f32]) -> Result<(Vec<f32>, f32)> {
-        let (first_output, scale) = self.run_encoder_trunk(audio)?;
-        let len = self.metadata.frame_length * self.metadata.rvq.dimension;
-        Ok((self.activations[first_output][..len].to_vec(), scale))
-    }
-
-    pub fn rvq_embeddings(&self) -> &[f32] {
-        &self.embeddings
-    }
-
-    pub fn rvq_norms(&self) -> &[f32] {
-        &self.norms
-    }
-
-    pub fn rvq_geometry(&self) -> (usize, usize, usize) {
-        (
-            self.metadata.rvq.codebooks,
-            self.metadata.rvq.entries,
-            self.metadata.rvq.dimension,
-        )
-    }
-
-    fn run_encoder_trunk(&mut self, audio: &[f32]) -> Result<(usize, f32)> {
+    fn run_encoder_trunk(
+        &self,
+        scratch: &mut EncoderScratch,
+        audio: &[f32],
+    ) -> Result<(usize, f32)> {
         let channels = self.metadata.channels;
         let segment_samples = self.metadata.segment_samples;
         if audio.len() != channels * segment_samples {
@@ -1402,20 +1660,20 @@ impl NativeEncodecEncoder {
                 audio.len()
             );
         }
-        self.audio.copy_from_slice(audio);
+        scratch.audio.copy_from_slice(audio);
         let scale = unsafe {
             normalize_audio_planar_to_nhwc(
-                self.audio.as_ptr(),
-                self.normalized.as_mut_ptr(),
+                scratch.audio.as_ptr(),
+                scratch.normalized.as_mut_ptr(),
                 segment_samples as c_int,
                 channels as c_int,
             )
         };
 
         {
-            let input = self.normalized.as_mut_ptr();
-            let output = self.activations[0].as_mut_ptr();
-            self.run_layer(0, input, output, false)?;
+            let input = scratch.normalized.as_mut_ptr();
+            let output = scratch.activations[0].as_mut_ptr();
+            self.run_layer(scratch, 0, input, output, false)?;
         }
         let mut current = 0usize;
         for (shortcut_layer, first_main, second_main, downsample) in [
@@ -1427,43 +1685,43 @@ impl NativeEncodecEncoder {
             let shortcut = unused_activation(&[current]);
             let main = unused_activation(&[current, shortcut]);
             {
-                let input = self.activations[current].as_mut_ptr();
-                let output = self.activations[shortcut].as_mut_ptr();
-                self.run_layer(shortcut_layer, input, output, false)?;
+                let input = scratch.activations[current].as_mut_ptr();
+                let output = scratch.activations[shortcut].as_mut_ptr();
+                self.run_layer(scratch, shortcut_layer, input, output, false)?;
             }
             {
-                let input = self.activations[current].as_mut_ptr();
-                let output = self.activations[main].as_mut_ptr();
-                self.run_layer(first_main, input, output, true)?;
+                let input = scratch.activations[current].as_mut_ptr();
+                let output = scratch.activations[main].as_mut_ptr();
+                self.run_layer(scratch, first_main, input, output, true)?;
             }
             let first_len = self.metadata.conv_layers[first_main].output_time
                 * self.metadata.conv_layers[first_main].output_channels;
             {
-                let output = self.activations[main].as_mut_ptr();
+                let output = scratch.activations[main].as_mut_ptr();
                 check(
                     unsafe { elu_nhwc_in_place(output, first_len as c_int) },
                     "encoder residual ELU",
                 )?;
             }
             {
-                let input = self.activations[main].as_mut_ptr();
-                let output = self.activations[current].as_mut_ptr();
-                self.run_layer(second_main, input, output, false)?;
+                let input = scratch.activations[main].as_mut_ptr();
+                let output = scratch.activations[current].as_mut_ptr();
+                self.run_layer(scratch, second_main, input, output, false)?;
             }
             let second_len = self.metadata.conv_layers[second_main].output_time
                 * self.metadata.conv_layers[second_main].output_channels;
             {
-                let destination = self.activations[current].as_mut_ptr();
-                let source = self.activations[shortcut].as_ptr();
+                let destination = scratch.activations[current].as_mut_ptr();
+                let source = scratch.activations[shortcut].as_ptr();
                 check(
                     unsafe { add_nhwc_in_place(destination, source, second_len as c_int) },
                     "encoder residual add",
                 )?;
             }
             {
-                let input = self.activations[current].as_mut_ptr();
-                let output = self.activations[shortcut].as_mut_ptr();
-                self.run_layer(downsample, input, output, true)?;
+                let input = scratch.activations[current].as_mut_ptr();
+                let output = scratch.activations[shortcut].as_mut_ptr();
+                self.run_layer(scratch, downsample, input, output, true)?;
             }
             current = shortcut;
         }
@@ -1471,20 +1729,20 @@ impl NativeEncodecEncoder {
         let first_output = unused_activation(&[current]);
         let second_output = unused_activation(&[current, first_output]);
         {
-            let input = self.activations[current].as_ptr();
-            let output = self.activations[first_output].as_mut_ptr();
-            self.run_lstm(0, input, output)?;
+            let input = scratch.activations[current].as_ptr();
+            let output = scratch.activations[first_output].as_mut_ptr();
+            self.run_lstm(scratch, 0, input, output)?;
         }
         {
-            let input = self.activations[first_output].as_ptr();
-            let output = self.activations[second_output].as_mut_ptr();
-            self.run_lstm(1, input, output)?;
+            let input = scratch.activations[first_output].as_ptr();
+            let output = scratch.activations[second_output].as_mut_ptr();
+            self.run_lstm(scratch, 1, input, output)?;
         }
         let frame_length = self.metadata.frame_length;
         let hidden_size = self.metadata.lstm_layers[0].hidden_size;
         {
-            let destination = self.activations[second_output].as_mut_ptr();
-            let source = self.activations[current].as_ptr();
+            let destination = scratch.activations[second_output].as_mut_ptr();
+            let source = scratch.activations[current].as_ptr();
             check(
                 unsafe {
                     add_nhwc_in_place(destination, source, (frame_length * hidden_size) as c_int)
@@ -1493,16 +1751,29 @@ impl NativeEncodecEncoder {
             )?;
         }
         {
-            let input = self.activations[second_output].as_mut_ptr();
-            let output = self.activations[first_output].as_mut_ptr();
-            self.run_layer(17, input, output, true)?;
+            let input = scratch.activations[second_output].as_mut_ptr();
+            let output = scratch.activations[first_output].as_mut_ptr();
+            self.run_layer(scratch, 17, input, output, true)?;
         }
         Ok((first_output, scale))
     }
 
-    /// Encodes one planar `[channel][segment_samples]` model window.
-    pub fn encode(&mut self, audio: &[f32]) -> Result<(Vec<u16>, f32)> {
-        let (first_output, scale) = self.run_encoder_trunk(audio)?;
+    fn encode_latents_with_scratch(
+        &self,
+        scratch: &mut EncoderScratch,
+        audio: &[f32],
+    ) -> Result<(Vec<f32>, f32)> {
+        let (first_output, scale) = self.run_encoder_trunk(scratch, audio)?;
+        let len = self.metadata.frame_length * self.metadata.rvq.dimension;
+        Ok((scratch.activations[first_output][..len].to_vec(), scale))
+    }
+
+    fn encode_with_scratch(
+        &self,
+        scratch: &mut EncoderScratch,
+        audio: &[f32],
+    ) -> Result<(Vec<u16>, f32)> {
+        let (first_output, scale) = self.run_encoder_trunk(scratch, audio)?;
         let frame_length = self.metadata.frame_length;
         let dimension = self.metadata.rvq.dimension;
         let entries = self.metadata.rvq.entries;
@@ -1510,11 +1781,11 @@ impl NativeEncodecEncoder {
         unsafe {
             check(
                 rvq_encode_simd_8(
-                    self.activations[first_output].as_ptr(),
-                    self.rvq_residual.as_mut_ptr(),
+                    scratch.activations[first_output].as_ptr(),
+                    scratch.rvq_residual.as_mut_ptr(),
                     self.embeddings.as_ptr(),
                     self.norms.as_ptr(),
-                    self.rvq_codes.as_mut_ptr(),
+                    scratch.rvq_codes.as_mut_ptr(),
                     frame_length as c_int,
                     dimension as c_int,
                     entries as c_int,
@@ -1523,7 +1794,7 @@ impl NativeEncodecEncoder {
                 "encoder residual vector quantizer",
             )?;
         }
-        let codes = self.rvq_codes.iter().map(|value| *value as u16).collect();
+        let codes = scratch.rvq_codes.iter().map(|value| *value as u16).collect();
         Ok((codes, scale))
     }
 }
@@ -1531,21 +1802,26 @@ impl NativeEncodecEncoder {
 /// A [`FrameCodec`] whose neural encoder and decoder are the native C kernel.
 pub struct NativeFrameCodec {
     bundle: FrameBundleMetadata,
-    decoder: NativeEncodecDecoder,
+    decoder: Option<NativeEncodecDecoder>,
     encoder: Option<NativeEncodecEncoder>,
 }
 
 impl NativeFrameCodec {
-    /// Opens a bundle directory that holds `bundle.json`, the q8 LM weights,
-    /// and a `decoder/` asset directory.
-    pub fn from_bundle_dir(bundle_dir: impl AsRef<Path>) -> Result<Self> {
-        let bundle_dir = bundle_dir.as_ref();
+    fn read_bundle(bundle_dir: &Path) -> Result<FrameBundleMetadata> {
         let bundle_path = bundle_dir.join("bundle.json");
         let bundle: FrameBundleMetadata = serde_json::from_str(
             &std::fs::read_to_string(&bundle_path)
                 .with_context(|| format!("failed to read {}", bundle_path.display()))?,
         )
         .with_context(|| format!("failed to parse {}", bundle_path.display()))?;
+        Ok(bundle)
+    }
+
+    /// Opens a bundle directory that holds `bundle.json`, the q8 LM weights,
+    /// and a `decoder/` asset directory.
+    pub fn from_bundle_dir(bundle_dir: impl AsRef<Path>) -> Result<Self> {
+        let bundle_dir = bundle_dir.as_ref();
+        let bundle = Self::read_bundle(bundle_dir)?;
         let decoder = NativeEncodecDecoder::from_dir(bundle_dir.join("decoder"))?;
         if decoder.metadata().num_codebooks != bundle.num_codebooks
             || decoder.metadata().frame_length != bundle.frame_length
@@ -1559,8 +1835,31 @@ impl NativeFrameCodec {
         }
         Ok(Self {
             bundle,
-            decoder,
+            decoder: Some(decoder),
             encoder: None,
+        })
+    }
+
+    /// Opens a bundle directory and loads only the native encoder, skipping
+    /// decoder weight loading and packing for fast encode-only cold starts.
+    pub fn from_bundle_dir_encoder_only(bundle_dir: impl AsRef<Path>) -> Result<Self> {
+        let bundle_dir = bundle_dir.as_ref();
+        let bundle = Self::read_bundle(bundle_dir)?;
+        let encoder = NativeEncodecEncoder::from_dir(bundle_dir.join("encoder"))?;
+        if encoder.metadata().num_codebooks != bundle.num_codebooks
+            || encoder.metadata().frame_length != bundle.frame_length
+            || encoder.metadata().channels != bundle.channels
+            || encoder.metadata().segment_samples != bundle.segment_samples
+        {
+            bail!(
+                "encoder metadata at {} does not match bundle.json",
+                bundle_dir.join("encoder").display()
+            );
+        }
+        Ok(Self {
+            bundle,
+            decoder: None,
+            encoder: Some(encoder),
         })
     }
 
@@ -1582,8 +1881,8 @@ impl NativeFrameCodec {
         Ok(codec)
     }
 
-    pub fn decoder(&self) -> &NativeEncodecDecoder {
-        &self.decoder
+    pub fn decoder(&self) -> Option<&NativeEncodecDecoder> {
+        self.decoder.as_ref()
     }
 
     pub fn encoder(&self) -> Option<&NativeEncodecEncoder> {
@@ -1614,11 +1913,15 @@ impl FrameCodec for NativeFrameCodec {
         let slice = audio
             .as_slice()
             .context("encoder audio is not C-contiguous")?;
-        let mut codes = Vec::with_capacity(batch * self.bundle.num_codebooks * self.bundle.frame_length);
+        let window_len = channels * samples;
+        let windows: Vec<&[f32]> = (0..batch)
+            .map(|item| &slice[item * window_len..(item + 1) * window_len])
+            .collect();
+        let encoded = encoder.encode_batch_parallel(&windows)?;
+        let mut codes =
+            Vec::with_capacity(batch * self.bundle.num_codebooks * self.bundle.frame_length);
         let mut scales = Vec::with_capacity(batch);
-        for item in 0..batch {
-            let start = item * channels * samples;
-            let (frame_codes, scale) = encoder.encode(&slice[start..start + channels * samples])?;
+        for (frame_codes, scale) in encoded {
             codes.extend(frame_codes.iter().map(|value| *value as i64));
             scales.push(scale);
         }
@@ -1631,7 +1934,6 @@ impl FrameCodec for NativeFrameCodec {
             .context("encoded scale shape does not match the batch")?;
         Ok((codes, scales))
     }
-
 
     fn decode_frame(&mut self, codes: &Array3<i64>, scale: &Array2<f32>) -> Result<Array3<f32>> {
         let (batch, codebooks, frame_length) = codes.dim();
@@ -1646,20 +1948,36 @@ impl FrameCodec for NativeFrameCodec {
                 scale.nrows()
             );
         }
+        let decoder = self
+            .decoder
+            .as_mut()
+            .context("the native kernel codec has no decoder loaded")?;
         let code_slice = codes
             .as_slice()
             .context("decoder codes are not C-contiguous")?;
         let scale_slice = scale
             .as_slice()
             .context("decoder scales are not C-contiguous")?;
+        let frame_code_len = codebooks * frame_length;
+        let frame_codes_storage: Vec<Vec<u16>> = (0..batch)
+            .map(|item| {
+                let start = item * frame_code_len;
+                code_slice[start..start + frame_code_len]
+                    .iter()
+                    .map(|value| *value as u16)
+                    .collect()
+            })
+            .collect();
+        let jobs: Vec<(&[u16], f32)> = frame_codes_storage
+            .iter()
+            .enumerate()
+            .map(|(item, frame_codes)| (frame_codes.as_slice(), scale_slice[item * scale.ncols()]))
+            .collect();
+        let decoded = decoder.decode_frames_parallel(&jobs)?;
         let samples = self.bundle.channels * self.bundle.segment_samples;
         let mut audio = Vec::with_capacity(batch * samples);
-        for item in 0..batch {
-            let start = item * codebooks * frame_length;
-            let frame = &code_slice[start..start + codebooks * frame_length];
-            let frame_codes: Vec<u16> = frame.iter().map(|value| *value as u16).collect();
-            let frame_scale = scale_slice[item * scale.ncols()];
-            audio.extend_from_slice(&self.decoder.decode_frame(&frame_codes, frame_scale)?);
+        for frame_audio in decoded {
+            audio.extend_from_slice(&frame_audio);
         }
         Array3::from_shape_vec(
             (batch, self.bundle.channels, self.bundle.segment_samples),

@@ -499,57 +499,69 @@ version; it has not been timed.
 
 `acv=5` and `acv=2` round trip byte-for-byte identically across Apple silicon
 (both dot-product and plain NEON kernels) and Linux x86-64 (SSE4.1 native
-neural kernels + AVX2/scalar q8 LM) across all five fixed profiles, and a
-WebAssembly build of the entropy decoder, scalar and SIMD, run under Node
-decodes natively written streams to the same codes. See
-[`CROSS_ARCH_PARITY.md`](CROSS_ARCH_PARITY.md) for the full cross-OS matrix,
-determinism invariants, and CI checks. `acv=5` has not yet been qualified in a
-browser; `dist/wasm-fixed-bundles/pkg` and the runtime scripts beside it
-predate `acv=5` and must be rebuilt before the browser runtime can read or
-write it.
+neural kernels + AVX2/scalar q8 LM) across all five fixed profiles, and the
+rebuilt WebAssembly package (`dist/wasm-fixed-bundles/pkg`) decodes and
+re-encodes both `acv=2` and `acv=5` streams byte-for-byte identically under
+Node/V8. See [`CROSS_ARCH_PARITY.md`](CROSS_ARCH_PARITY.md) for the full
+cross-OS matrix, determinism invariants, and CI checks. Full browser WebGPU
+end-to-end qualification on `acv=5` remains to be run in Chrome/WebKit.
 
-### Rate-distortion RVQ search (`--rdo-lambda`, `--rvq-beam`)
+### Rate-distortion RVQ search (`--rdo-preset`, `--rdo-lambda`, `--rvq-beam`)
 
-The native CLI encoder supports optional encoder-side rate-distortion
+The native CLI (`encodec-rs encode`) and Apple MLX bridge
+(`encodeEcdcWithRdo`) support optional encoder-side rate-distortion
 optimisation (`min D + λ·R`) with multi-stage RVQ beam search over the exact
 entropy LM (`src/rdo.rs`). It emits standard `acv=2` or `acv=5` streams with
-zero decoder or format changes. With defaults (`--rdo-lambda 0 --rvq-beam 1`),
-encoding is byte-identical to greedy RVQ.
+zero decoder or format changes. With defaults (`--rdo-preset off`), encoding is
+byte-identical to greedy RVQ.
 
-Measured on `testdata/westside_4s_48khz_stereo.wav` (4.00 s, 48 kHz stereo):
+Perceptual evaluation (SNR, SI-SDR, 64-band Mel-LSD, multi-resolution STFT LSD,
+8–20 kHz balance, and stereo Side SNR) plus playable WAV/ECDC A/B samples are
+in [`docs/listening-experiments/rdo-2026-11/README.md`](docs/listening-experiments/rdo-2026-11/README.md):
 
-| Mode | Bytes | Rate | vs `acv=2` | vs `acv=5` | SNR | SI-SDR | macOS / Linux enc |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 12 kbps `acv=2` greedy | 4,589 | 9.18 kbps | — | +6.7% | 10.77 dB | 10.43 dB | — |
-| 12 kbps `acv=5` greedy | 4,299 | 8.60 kbps | −6.3% | — | 10.77 dB | 10.43 dB | 0.81 s / 1.89 s |
-| 12 kbps `acv=5` `--rvq-beam 8 --rdo-lambda 0` | 4,215 | 8.43 kbps | −8.1% | −2.0% | 11.16 dB | 10.86 dB | — |
-| 12 kbps `acv=5` `--rvq-beam 4 --rdo-lambda 1.0` | 3,830 | 7.66 kbps | −16.5% | −10.9% | 10.76 dB | 10.44 dB | 0.91 s / 2.38 s |
-| 12 kbps `acv=5` `--rvq-beam 8 --rdo-lambda 1.0` | 3,814 | 7.63 kbps | −16.9% | −11.3% | 10.92 dB | 10.61 dB | 1.19 s / 3.00 s |
-| 12 kbps `acv=5` `--rvq-beam 8 --rdo-lambda 1.5` | 3,658 | 7.32 kbps | −20.3% | −14.9% | 10.68 dB | 10.37 dB | — |
-| 24 kbps `acv=5` greedy | 9,322 | 18.64 kbps | −6.1% | — | 13.05 dB | 12.85 dB | 0.87 s / 2.16 s |
-| 24 kbps `acv=5` `--rvq-beam 4 --rdo-lambda 0.5` | 8,664 | 17.33 kbps | −12.7% | −7.1% | 13.03 dB | 12.85 dB | 1.33 s / 3.22 s |
+| Preset / Mode | Bytes | Rate | vs `acv=2` | vs `acv=5` | SNR / SI-SDR | Mel-LSD ↓ | MR-STFT ↓ | Linux x86-64 enc |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 12 kbps `acv=2` greedy (`off`) | 4,589 | 9.18 kbps | — | +6.7% | 10.77 / 10.43 dB | 4.46 dB | 11.68 dB | 0.87 s |
+| 12 kbps `acv=5` greedy (`off`) | 4,299 | 8.60 kbps | −6.3% | — | 10.77 / 10.43 dB | 4.46 dB | 11.68 dB | 0.88 s |
+| 12 kbps `acv=5` **`--rdo-preset quality`** (`b=4, λ=0.5`) | **4,024** | **8.05 kbps** | **−12.3%** | **−6.4%** | **10.88 / 10.56 dB** | **4.44 dB** | **11.64 dB** | **1.44 s** |
+| 12 kbps `acv=5` **`--rdo-preset balanced`** (`b=8, λ=1.0`) | **3,814** | **7.63 kbps** | **−16.9%** | **−11.3%** | **10.92 / 10.61 dB** | 4.50 dB | 11.68 dB | 1.97 s |
+| 12 kbps `acv=5` **`--rdo-preset compact`** (`b=8, λ=1.5`) | **3,658** | **7.32 kbps** | **−20.3%** | **−14.9%** | 10.68 / 10.37 dB | 4.62 dB | 11.74 dB | 1.94 s |
+| 24 kbps `acv=5` greedy (`off`) | 9,322 | 18.64 kbps | −6.1% | — | 13.05 / 12.85 dB | 4.06 dB | 11.49 dB | 1.04 s |
+| 24 kbps `acv=5` **`--rdo-preset quality`** (`b=4, λ=0.5`) | **8,664** | **17.33 kbps** | **−12.7%** | **−7.1%** | 13.03 / 12.85 dB | **4.05 dB** | **11.42 dB** | 2.33 s |
 
-All RDO streams verified byte-identical across macOS ARM64 and Linux x86-64 and
-decoded identically with the standard decoder.
+`quality` (`beam=4, λ=0.5`) strictly beats greedy RVQ on every perceptual and
+waveform metric at both 12 kbps and 24 kbps while cutting 12.3–12.7% vs `acv=2`.
+All RDO streams verified byte-identical across macOS ARM64 and Linux x86-64.
 
-### Throughput optimisations
+### Runtime optimisations (Lambda / iOS MLX / Browser WASM & WebGPU)
 
-- **Runtime-detected x86-64 AVX2 q8 LM (`src/quantized_lm.rs`):** Exact `i64`
-  accumulation via `_mm256_madd_epi16` matching the scalar, NEON, `sdot`, and
-  WASM `simd128` paths bit-for-bit.
-- **Chunk-parallel native LM (`src/ecdc.rs`, `src/rdo.rs`):** Multi-chunk encode
-  and decode share read-only `Arc<QuantizedLmWeights>` across `std::thread::scope`
-  workers (override thread count with `ENCODEC_RS_LM_THREADS`). Combined with
-  AVX2, 4 s 12–24 kbps `acv=5` CLI decode drops from 4.06–4.72 s to 1.66–1.83 s
-  on Linux x86-64 (2.4–2.6×) and 2.06–2.10 s to 0.69–0.79 s on macOS ARM64
-  (2.6–3.0×), with bit-identical output.
-- **Reusable WASM LM session (`QuantizedLmSession` in `src/wasm.rs`):** Parses
-  q8 weights and `ELMX0001` extensions once per track and reuses LM state and
-  scratch buffers across chunks in the browser runtimes.
-- **Multi-workgroup WebGPU `GroupNorm` (`browser-runtime/webgpu-kernel-runtime.js`):**
-  Replaces the single-workgroup reduction/normalisation shader with a
-  multi-workgroup two-pass mean/variance reduction and parallel normalisation
-  pass.
+- **Lambda / Native Linux & macOS (`src/native_kernel.rs`, `src/quantized_lm.rs`, `src/ecdc.rs`):**
+  - Encoder-only bundle loader (`NativeFrameCodec::from_bundle_dir_encoder_only`)
+    skips decoder weight loading and packing on encode cold starts.
+  - Runtime-detected x86-64 AVX2 q8 LM (`_mm256_madd_epi16`, exact `i64`
+    accumulation) plus chunk-parallel native C neural encode/decode and
+    chunk-parallel LM sharing immutable weights across `std::thread::scope`
+    workers (configure with `ENCODEC_RS_THREADS`, or per-stage
+    `ENCODEC_RS_LM_THREADS` / `ENCODEC_RS_NEURAL_THREADS`).
+  - On Linode Linux x86-64 (4 s `westside`, `acv=5`), 12 kbps greedy drops from
+    3.92 s / 4.06 s to **0.84 s / 0.79 s (4.7–5.1× faster)** and 24 kbps from
+    5.04 s / 4.72 s to **1.06 s / 0.99 s (4.8× faster)**; 1-thread Lambda mode
+    (`ENCODEC_RS_THREADS=1`) drops to **2.31 s / 2.04 s (1.7–2.0× faster)**, all
+    bit-identical.
+- **iOS / Apple MLX (`src/ecdc.rs`, `src/mlx_bridge.rs`, `apple/`):**
+  - Decouples Metal `frame_batch_size` (which stays `1` on iOS to cap GPU RAM)
+    from parallel CPU LM encoding and overlaps CPU LM batches concurrently
+    behind Metal neural frames (both standard greedy and `encodeEcdcWithRdo`),
+    plus parallel multi-core LM decoding (`decode_lm_chunks_parallel`).
+- **Browser WASM SIMD128 & WebGPU (`src/wasm.rs`, `browser-runtime/`, `dist/wasm-fixed-bundles/`):**
+  - Rebuilt `dist/wasm-fixed-bundles/pkg` (`scripts/refresh-wasm-runtime.sh`)
+    with `+simd128`, `acv=5`, and `QuantizedLmSession` (parses weights and
+    `ELMX0001` extensions once per track). In Node v26 WASM SIMD128,
+    `QuantizedLmSession` cuts `acv=5` encode from 446.1 ms/chunk to
+    **268.6 ms/chunk (1.66×)** and decode from 331.8 ms/chunk to
+    **266.8 ms/chunk (1.24×)**, bringing `acv=5` within 1–3% of `acv=2`.
+  - Synced multi-workgroup WebGPU `GroupNorm`, LSTM shared-memory barrier fix,
+    and `acv=2`/`acv=5` `lmh` verification into `dist/wasm-fixed-bundles/`.
 
 ## Release bundle layout
 

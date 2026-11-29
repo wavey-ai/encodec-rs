@@ -142,10 +142,29 @@ export async function createWebGpuKernels(device, resources) {
     });
   };
 
+  const groupNormBindGroupLayout = device.createBindGroupLayout({
+    label: "group norm bind group layout",
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+      { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+      { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+      { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+      { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+    ],
+  });
+  const groupNormPipelineLayout = device.createPipelineLayout({
+    label: "group norm pipeline layout",
+    bindGroupLayouts: [groupNormBindGroupLayout],
+  });
+
   const [
     normalizeAudio,
     conv1d,
-    groupNorm,
+    groupNormSumPartials,
+    groupNormFinalizeMean,
+    groupNormVariancePartials,
+    groupNormFinalizeVariance,
+    groupNormApply,
     add,
     copy,
     lstmSequence,
@@ -157,7 +176,11 @@ export async function createWebGpuKernels(device, resources) {
   ] = await Promise.all([
     compile("normalize audio", NORMALIZE_AUDIO_SHADER),
     compile("conv1d", CONV1D_SHADER),
-    compile("group norm", GROUP_NORM_SHADER),
+    compile("group norm sum partials", GROUP_NORM_SHADER, "sumPartials", groupNormPipelineLayout),
+    compile("group norm finalize mean", GROUP_NORM_SHADER, "finalizeMean", groupNormPipelineLayout),
+    compile("group norm variance partials", GROUP_NORM_SHADER, "variancePartials", groupNormPipelineLayout),
+    compile("group norm finalize variance", GROUP_NORM_SHADER, "finalizeVariance", groupNormPipelineLayout),
+    compile("group norm apply", GROUP_NORM_SHADER, "applyNorm", groupNormPipelineLayout),
     compile("add", ADD_SHADER),
     compile("copy", COPY_SHADER),
     compile("LSTM sequence", LSTM_SEQUENCE_SHADER),
@@ -171,10 +194,21 @@ export async function createWebGpuKernels(device, resources) {
   const kernels = {
     device,
     resources,
+    layouts: {
+      groupNorm: groupNormBindGroupLayout,
+    },
+    scratch: {
+      // 256 partial-sum slots + mean [256] + inverseDeviation [257], padded to vec4.
+      groupNorm: resources.storage(260, "group norm scratch"),
+    },
     pipelines: {
       normalizeAudio,
       conv1d,
-      groupNorm,
+      groupNormSumPartials,
+      groupNormFinalizeMean,
+      groupNormVariancePartials,
+      groupNormFinalizeVariance,
+      groupNormApply,
       add,
       copy,
       lstmSequence,
@@ -296,28 +330,44 @@ export function createGroupNormOperation(kernels, options) {
     storageChannels = channels,
     label = "group norm",
   } = options;
+  const length = time * channels;
+  const reduceGroups = Math.min(256, Math.max(1, Math.ceil(length / (256 * 4))));
+  const applyGroups = Math.min(65535, Math.max(1, Math.ceil(length / 256)));
   const scaleBuffer = kernels.resources.upload(scale, `${label} scale`);
   const biasBuffer = kernels.resources.upload(bias, `${label} bias`);
   const params = uniformU32(kernels.resources, [
     time,
     channels,
     storageChannels,
-    time * channels,
+    length,
+    reduceGroups,
+    applyGroups,
+    0,
+    0,
   ], `${label} parameters`);
   const bindGroup = kernels.device.createBindGroup({
     label: `${label} bind group`,
-    layout: kernels.pipelines.groupNorm.getBindGroupLayout(0),
+    layout: kernels.layouts.groupNorm,
     entries: [
       bufferEntry(0, values),
       bufferEntry(1, scaleBuffer),
       bufferEntry(2, biasBuffer),
-      bufferEntry(3, params),
+      bufferEntry(3, kernels.scratch.groupNorm),
+      bufferEntry(4, params),
     ],
   });
   return (pass) => {
-    pass.setPipeline(kernels.pipelines.groupNorm);
+    pass.setPipeline(kernels.pipelines.groupNormSumPartials);
     pass.setBindGroup(0, bindGroup);
+    pass.dispatchWorkgroups(reduceGroups);
+    pass.setPipeline(kernels.pipelines.groupNormFinalizeMean);
     pass.dispatchWorkgroups(1);
+    pass.setPipeline(kernels.pipelines.groupNormVariancePartials);
+    pass.dispatchWorkgroups(reduceGroups);
+    pass.setPipeline(kernels.pipelines.groupNormFinalizeVariance);
+    pass.dispatchWorkgroups(1);
+    pass.setPipeline(kernels.pipelines.groupNormApply);
+    pass.dispatchWorkgroups(applyGroups);
   };
 }
 
@@ -376,6 +426,9 @@ export function createLstmLayerOperation(kernels, options) {
     label,
   } = options;
   const gateSize = 4 * hiddenSize;
+  if (hiddenSize > 512) {
+    throw new Error(`WebGPU LSTM kernel supports hiddenSize <= 512, got ${hiddenSize}`);
+  }
   const projection = createConv1dOperation(kernels, {
     input,
     output: gates,
@@ -792,14 +845,22 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 `;
 
 const GROUP_NORM_SHADER = /* wgsl */ `
-struct Params { time: u32, channels: u32, storageChannels: u32, length: u32 }
+struct Params {
+  time: u32,
+  channels: u32,
+  storageChannels: u32,
+  length: u32,
+  reduceGroups: u32,
+  applyGroups: u32,
+  padding0: u32,
+  padding1: u32,
+}
 @group(0) @binding(0) var<storage, read_write> values: array<f32>;
 @group(0) @binding(1) var<storage, read> scales: array<f32>;
 @group(0) @binding(2) var<storage, read> biases: array<f32>;
-@group(0) @binding(3) var<uniform> params: Params;
+@group(0) @binding(3) var<storage, read_write> scratch: array<f32>;
+@group(0) @binding(4) var<uniform> params: Params;
 var<workgroup> sums: array<f32, 256>;
-var<workgroup> mean: f32;
-var<workgroup> inverseDeviation: f32;
 
 fn storageIndex(index: u32) -> u32 {
   let time = index / params.channels;
@@ -808,10 +869,14 @@ fn storageIndex(index: u32) -> u32 {
 }
 
 @compute @workgroup_size(256)
-fn main(@builtin(local_invocation_id) local: vec3<u32>) {
+fn sumPartials(
+  @builtin(workgroup_id) workgroup: vec3<u32>,
+  @builtin(local_invocation_id) local: vec3<u32>,
+) {
   let lane = local.x;
+  let stride = params.reduceGroups * 256u;
   var sum = 0.0;
-  for (var index = lane; index < params.length; index += 256u) {
+  for (var index = workgroup.x * 256u + lane; index < params.length; index += stride) {
     sum += values[storageIndex(index)];
   }
   sums[lane] = sum;
@@ -820,10 +885,35 @@ fn main(@builtin(local_invocation_id) local: vec3<u32>) {
     if (lane < width) { sums[lane] += sums[lane + width]; }
     workgroupBarrier();
   }
-  if (lane == 0u) { mean = sums[0] / f32(params.length); }
+  if (lane == 0u) {
+    scratch[workgroup.x] = sums[0];
+  }
+}
+
+@compute @workgroup_size(256)
+fn finalizeMean(@builtin(local_invocation_id) local: vec3<u32>) {
+  let lane = local.x;
+  sums[lane] = select(0.0, scratch[lane], lane < params.reduceGroups);
   workgroupBarrier();
+  for (var width = 128u; width > 0u; width >>= 1u) {
+    if (lane < width) { sums[lane] += sums[lane + width]; }
+    workgroupBarrier();
+  }
+  if (lane == 0u) {
+    scratch[256u] = sums[0] / f32(params.length);
+  }
+}
+
+@compute @workgroup_size(256)
+fn variancePartials(
+  @builtin(workgroup_id) workgroup: vec3<u32>,
+  @builtin(local_invocation_id) local: vec3<u32>,
+) {
+  let lane = local.x;
+  let mean = scratch[256u];
+  let stride = params.reduceGroups * 256u;
   var squared = 0.0;
-  for (var index = lane; index < params.length; index += 256u) {
+  for (var index = workgroup.x * 256u + lane; index < params.length; index += stride) {
     let difference = values[storageIndex(index)] - mean;
     squared += difference * difference;
   }
@@ -834,10 +924,33 @@ fn main(@builtin(local_invocation_id) local: vec3<u32>) {
     workgroupBarrier();
   }
   if (lane == 0u) {
-    inverseDeviation = inverseSqrt(sums[0] / f32(params.length) + 1.0e-5);
+    scratch[workgroup.x] = sums[0];
   }
+}
+
+@compute @workgroup_size(256)
+fn finalizeVariance(@builtin(local_invocation_id) local: vec3<u32>) {
+  let lane = local.x;
+  sums[lane] = select(0.0, scratch[lane], lane < params.reduceGroups);
   workgroupBarrier();
-  for (var index = lane; index < params.length; index += 256u) {
+  for (var width = 128u; width > 0u; width >>= 1u) {
+    if (lane < width) { sums[lane] += sums[lane + width]; }
+    workgroupBarrier();
+  }
+  if (lane == 0u) {
+    scratch[257u] = inverseSqrt(sums[0] / f32(params.length) + 1.0e-5);
+  }
+}
+
+@compute @workgroup_size(256)
+fn applyNorm(
+  @builtin(workgroup_id) workgroup: vec3<u32>,
+  @builtin(local_invocation_id) local: vec3<u32>,
+) {
+  let mean = scratch[256u];
+  let inverseDeviation = scratch[257u];
+  let stride = params.applyGroups * 256u;
+  for (var index = workgroup.x * 256u + local.x; index < params.length; index += stride) {
     let channel = index % params.channels;
     let offset = storageIndex(index);
     values[offset] = (values[offset] - mean) * inverseDeviation * scales[channel] + biases[channel];
@@ -881,46 +994,60 @@ struct Params { sequenceLength: u32, hiddenSize: u32, gateSize: u32, padding: u3
 @group(0) @binding(3) var<storage, read_write> cell: array<f32>;
 @group(0) @binding(4) var<storage, read_write> outputValues: array<f32>;
 @group(0) @binding(5) var<uniform> params: Params;
-fn sigmoid(value: f32) -> f32 { return 1.0 / (1.0 + exp(-value)); }
-fn stableTanh(value: f32) -> f32 { return 2.0 * sigmoid(2.0 * value) - 1.0; }
+var<workgroup> sharedGates: array<f32, 2048>;
+var<workgroup> sharedHidden: array<f32, 512>;
+var<workgroup> sharedCell: array<f32, 512>;
+fn sigmoid(value: f32) -> f32 {
+  let clamped = clamp(value, -80.0, 80.0);
+  return 1.0 / (1.0 + exp(-clamped));
+}
+fn stableTanh(value: f32) -> f32 {
+  let clamped = clamp(2.0 * value, -80.0, 80.0);
+  return 2.0 / (1.0 + exp(-clamped)) - 1.0;
+}
 @compute @workgroup_size(256)
 fn main(@builtin(local_invocation_id) local: vec3<u32>) {
   let lane = local.x;
   let gateBlocks = params.gateSize / 4u;
   for (var time = 0u; time < params.sequenceLength; time++) {
-    if (time > 0u) {
-      for (var block = lane; block < gateBlocks; block += 256u) {
-        let gateOffset = time * params.gateSize + block * 4u;
-        var value = vec4(
-          gates[gateOffset],
-          gates[gateOffset + 1u],
-          gates[gateOffset + 2u],
-          gates[gateOffset + 3u],
-        );
+    let base = time * params.gateSize;
+    for (var block = lane; block < gateBlocks; block += 256u) {
+      let localGate = block * 4u;
+      let gateOffset = base + localGate;
+      var value = vec4(
+        gates[gateOffset],
+        gates[gateOffset + 1u],
+        gates[gateOffset + 2u],
+        gates[gateOffset + 3u],
+      );
+      if (time > 0u) {
         for (var index = 0u; index < params.hiddenSize; index++) {
-          value += hidden[index] * weights[block * params.hiddenSize + index];
+          value += sharedHidden[index] * weights[block * params.hiddenSize + index];
         }
-        gates[gateOffset] = value.x;
-        gates[gateOffset + 1u] = value.y;
-        gates[gateOffset + 2u] = value.z;
-        gates[gateOffset + 3u] = value.w;
       }
+      sharedGates[localGate] = value.x;
+      sharedGates[localGate + 1u] = value.y;
+      sharedGates[localGate + 2u] = value.z;
+      sharedGates[localGate + 3u] = value.w;
     }
     workgroupBarrier();
     for (var index = lane; index < params.hiddenSize; index += 256u) {
-      let base = time * params.gateSize;
-      let inputGate = sigmoid(gates[base + index]);
-      let outputGate = sigmoid(gates[base + params.hiddenSize + index]);
-      let forgetGate = sigmoid(gates[base + 2u * params.hiddenSize + index]);
-      let cellGate = stableTanh(gates[base + 3u * params.hiddenSize + index]);
-      let previousCell = select(cell[index], 0.0, time == 0u);
+      let inputGate = sigmoid(sharedGates[index]);
+      let outputGate = sigmoid(sharedGates[params.hiddenSize + index]);
+      let forgetGate = sigmoid(sharedGates[2u * params.hiddenSize + index]);
+      let cellGate = stableTanh(sharedGates[3u * params.hiddenSize + index]);
+      let previousCell = select(sharedCell[index], 0.0, time == 0u);
       let nextCell = forgetGate * previousCell + inputGate * cellGate;
       let nextHidden = outputGate * stableTanh(nextCell);
-      cell[index] = nextCell;
-      hidden[index] = nextHidden;
+      sharedCell[index] = nextCell;
+      sharedHidden[index] = nextHidden;
       outputValues[time * params.hiddenSize + index] = nextHidden;
     }
     workgroupBarrier();
+  }
+  for (var index = lane; index < params.hiddenSize; index += 256u) {
+    hidden[index] = sharedHidden[index];
+    cell[index] = sharedCell[index];
   }
 }
 `;

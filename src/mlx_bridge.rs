@@ -10,20 +10,23 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use anyhow::{bail, Context, Result};
 use ndarray::{s, Array2, Array3, ArrayView3, ShapeBuilder};
 
+use crate::binary::write_chunk;
 use crate::ecdc::{
     decode_ecdc_model_window_views_with_batch_size_and_progress, decode_ecdc_with_batch_size,
     decode_ecdc_with_batch_size_and_progress, encode_audio_view_to_ecdc_stream_with_options,
-    encode_audio_view_to_ecdc_with_options, EcdcDecodeProgressStage, FrameCodec,
+    encode_audio_view_to_ecdc_with_options, encode_ecdc_header_from_bundle_with_options,
+    EcdcDecodeProgressStage, FrameCodec, LmCodec,
 };
 use crate::ecdc::{encode_audio_view_to_dual_ecdc_with_options, DualEcdcEncodeResult};
 use crate::ecdc_presets::fixed_context_samples;
 use crate::format::{
-    ecdc_chunk_layout_from_ms, is_supported_bitstream_version, segment_frame_length,
-    segment_starts, DEFAULT_WRITE_BITSTREAM_VERSION,
+    ecdc_chunk_layout_from_ms, entropy_parameters, is_supported_bitstream_version,
+    segment_frame_length, segment_starts, DEFAULT_WRITE_BITSTREAM_VERSION,
 };
 use crate::metadata::FrameBundleMetadata;
 use crate::portable_lm::PortableLmCodec;
 use crate::portable_lm::PortablePairedLmCodec;
+use crate::rdo::{encode_rdo_lm_chunks_parallel, RdoConfig};
 
 /// Entropy coding version (`acv`) the encode entry points write. Decode needs
 /// no setting: it follows each stream's header.
@@ -231,6 +234,18 @@ pub type EncodecRsMlxDecodeFrameFn = unsafe extern "C" fn(
     scales_len: usize,
     audio_out: *mut f32,
     audio_len: usize,
+) -> i32;
+
+pub type EncodecRsMlxEncodeLatentsFn = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    audio: *const f32,
+    batch: usize,
+    channels: usize,
+    samples: usize,
+    latents_out: *mut f32,
+    latents_len: usize,
+    scales_out: *mut f32,
+    scales_len: usize,
 ) -> i32;
 
 #[repr(C)]
@@ -1271,6 +1286,230 @@ pub unsafe extern "C" fn encodec_rs_mlx_decode_ecdc_planar_f32le_to_path(
     }
 }
 
+/// Encodes interleaved `[samples, channels]` float32 audio using the MLX
+/// pre-RVQ encoder callback + parallel Rust RDO beam-search LM (`src/rdo.rs`).
+///
+/// Pipelining decouples Metal `frame_batch_size` (e.g. 1 on iOS) from the CPU
+/// RDO/LM batch so Metal encodes the next group of latents concurrently while
+/// CPU cores run parallel RDO beam search on the previous group.
+///
+/// # Safety
+///
+/// `bundle_dir` must be a valid NUL-terminated path; `audio`, `rvq_embeddings`,
+/// and `rvq_norms` must point to valid float slices of their stated lengths.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn encodec_rs_mlx_encode_ecdc_rdo_interleaved(
+    bundle_dir: *const c_char,
+    audio: *const f32,
+    channels: usize,
+    samples: usize,
+    frame_batch_size: usize,
+    rdo_lambda: f32,
+    rvq_beam: usize,
+    rvq_embeddings: *const f32,
+    rvq_embeddings_len: usize,
+    rvq_norms: *const f32,
+    rvq_norms_len: usize,
+    rvq_dim: usize,
+    user_data: *mut c_void,
+    encode_latents: Option<EncodecRsMlxEncodeLatentsFn>,
+) -> EncodecRsMlxByteResult {
+    let result = (|| -> Result<Vec<u8>> {
+        let bundle_dir = bundle_dir_from_c(bundle_dir)?;
+        let encode_latents_fn = encode_latents
+            .ok_or_else(|| anyhow::anyhow!("encode_latents callback is required for RDO encode"))?;
+        let rdo_config = RdoConfig {
+            lambda: rdo_lambda,
+            beam_width: rvq_beam,
+        }
+        .validate()?;
+
+        let bundle_path = bundle_dir.join("bundle.json");
+        let bundle: FrameBundleMetadata = serde_json::from_slice(
+            &std::fs::read(&bundle_path)
+                .with_context(|| format!("failed to read {}", bundle_path.display()))?,
+        )
+        .with_context(|| format!("failed to parse {}", bundle_path.display()))?;
+        bundle.validate_lm()?;
+
+        if channels != bundle.channels {
+            bail!(
+                "audio channel count {channels} does not match bundle {}",
+                bundle.channels
+            );
+        }
+        let context = fixed_context_samples(bundle.segment_samples, bundle.segment_stride)?
+            .context("RDO MLX encode currently supports fixed-context bundles only")?;
+
+        let total_samples = channels
+            .checked_mul(samples)
+            .ok_or_else(|| anyhow::anyhow!("audio sample count overflow"))?;
+        let interleaved = if total_samples == 0 {
+            &[][..]
+        } else {
+            if audio.is_null() {
+                bail!("audio pointer is null");
+            }
+            slice::from_raw_parts(audio, total_samples)
+        };
+        if rvq_embeddings.is_null() || rvq_norms.is_null() {
+            bail!("RVQ codebook pointers must be non-null");
+        }
+        let embeddings = slice::from_raw_parts(rvq_embeddings, rvq_embeddings_len);
+        let norms = slice::from_raw_parts(rvq_norms, rvq_norms_len);
+
+        let bitstream_version = encode_bitstream_version();
+        let mut lm_codec =
+            PortableLmCodec::from_dir(&bundle_dir)?.with_bitstream_version(bitstream_version)?;
+        lm_codec.prepare_bitstream_version(bitstream_version)?;
+        let weights_arc = lm_codec
+            .prepared_weights_arc()
+            .context("portable LM did not expose shared weights")?;
+        let lm_hash = lm_codec
+            .bitstream_lm_hash()
+            .map(str::to_owned)
+            .context("bundle LM does not expose its weight hash")?;
+        let params = entropy_parameters(&bundle, bitstream_version)?;
+
+        let mut out = encode_ecdc_header_from_bundle_with_options(
+            &bundle,
+            samples,
+            None,
+            Some(lm_hash),
+            None,
+            bitstream_version,
+        )?;
+
+        let starts = segment_starts(samples, bundle.segment_stride);
+        if starts.is_empty() {
+            return Ok(out);
+        }
+        let neural_batch = frame_batch_size.max(1);
+        let lm_batch = neural_batch.max(
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(8)
+                .min(starts.len()),
+        );
+        let window_len = channels * bundle.segment_samples;
+        let latent_per_chunk = bundle.frame_length * rvq_dim;
+
+        let encode_latent_group =
+            |group_starts: &[usize]| -> Result<Vec<(Vec<f32>, f32)>> {
+                let mut group_latents = Vec::with_capacity(group_starts.len());
+                for sub_starts in group_starts.chunks(neural_batch) {
+                    let batch = sub_starts.len();
+                    let mut batch_audio = vec![0.0_f32; batch * window_len];
+                    for (batch_idx, &start) in sub_starts.iter().enumerate() {
+                        let dst_base = batch_idx * window_len;
+                        for sample in 0..bundle.segment_samples {
+                            let absolute = start as isize - context as isize + sample as isize;
+                            if absolute >= 0 && (absolute as usize) < samples {
+                                let src_frame = (absolute as usize) * channels;
+                                for channel in 0..channels {
+                                    batch_audio[dst_base + channel * bundle.segment_samples + sample] =
+                                        interleaved[src_frame + channel];
+                                }
+                            }
+                        }
+                    }
+                    let mut latents_out = vec![0.0_f32; batch * latent_per_chunk];
+                    let mut scales_out = vec![0.0_f32; batch];
+                    let status = encode_latents_fn(
+                        user_data,
+                        batch_audio.as_ptr(),
+                        batch,
+                        channels,
+                        bundle.segment_samples,
+                        latents_out.as_mut_ptr(),
+                        latents_out.len(),
+                        scales_out.as_mut_ptr(),
+                        scales_out.len(),
+                    );
+                    if status != 0 {
+                        bail!("MLX encode_latents callback failed with status {status}");
+                    }
+                    for batch_idx in 0..batch {
+                        let start_idx = batch_idx * latent_per_chunk;
+                        group_latents.push((
+                            latents_out[start_idx..start_idx + latent_per_chunk].to_vec(),
+                            scales_out[batch_idx],
+                        ));
+                    }
+                }
+                Ok(group_latents)
+            };
+
+        let mut pending: Option<Vec<(Vec<f32>, f32)>> = None;
+        for group_starts in starts.chunks(lm_batch) {
+            let next_group = if let Some(prev_group) = pending.take() {
+                let (rdo_result, neural_result) = std::thread::scope(|scope| {
+                    let weights_ref = &weights_arc;
+                    let bundle_ref = &bundle;
+                    let rdo_handle = scope.spawn(move || {
+                        let jobs: Vec<(&[f32], f32, usize)> = prev_group
+                            .iter()
+                            .map(|(latents, scale)| {
+                                (latents.as_slice(), *scale, bundle_ref.frame_length)
+                            })
+                            .collect();
+                        encode_rdo_lm_chunks_parallel(
+                            weights_ref,
+                            bundle_ref,
+                            &jobs,
+                            embeddings,
+                            norms,
+                            rvq_dim,
+                            params,
+                            rdo_config,
+                        )
+                    });
+                    let neural = encode_latent_group(group_starts);
+                    let rdo = rdo_handle
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("parallel RDO encode thread panicked"))
+                        .and_then(|res| res);
+                    (rdo, neural)
+                });
+                for payload in rdo_result? {
+                    write_chunk(&mut out, &payload, true)?;
+                }
+                neural_result?
+            } else {
+                encode_latent_group(group_starts)?
+            };
+            pending = Some(next_group);
+        }
+
+        if let Some(last_group) = pending {
+            let jobs: Vec<(&[f32], f32, usize)> = last_group
+                .iter()
+                .map(|(latents, scale)| (latents.as_slice(), *scale, bundle.frame_length))
+                .collect();
+            let payloads = encode_rdo_lm_chunks_parallel(
+                &weights_arc,
+                &bundle,
+                &jobs,
+                embeddings,
+                norms,
+                rvq_dim,
+                params,
+                rdo_config,
+            )?;
+            for payload in payloads {
+                write_chunk(&mut out, &payload, true)?;
+            }
+        }
+        Ok(out)
+    })();
+
+    match result {
+        Ok(bytes) => byte_success(bytes),
+        Err(error) => byte_error(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1318,5 +1557,106 @@ mod tests {
             output,
             vec![1.0, 101.0, 2.0, 102.0, 11.0, 111.0, 12.0, 112.0, 13.0, 113.0, 14.0, 114.0,],
         );
+    }
+
+    #[cfg(feature = "native-kernel")]
+    #[test]
+    fn mlx_rdo_bridge_matches_native_rdo_and_batch_one_pipelines_identically() {
+        let bundle_dir = Path::new("dist/wasm-fixed-bundles/bundles/encodec_48khz_12kbps_1333ms");
+        if !bundle_dir.join("bundle.json").exists()
+            || !bundle_dir.join("encoder/metadata.json").exists()
+        {
+            eprintln!("skipping MLX RDO bridge test; fixed bundle unavailable");
+            return;
+        }
+        let mut encoder =
+            crate::native_kernel::NativeEncodecEncoder::from_dir(bundle_dir.join("encoder"))
+                .unwrap();
+        let (_, _, rvq_dim) = encoder.rvq_geometry();
+        let embeddings = encoder.rvq_embeddings().to_vec();
+        let norms = encoder.rvq_norms().to_vec();
+
+        // 2.0 s of deterministic stereo audio (2 chunks) so pipelined batch=1 & batch=2 both run.
+        let channels = 2usize;
+        let frames = 96_000usize;
+        let mut interleaved = vec![0.0_f32; frames * channels];
+        for i in 0..frames {
+            let t = i as f32 / 48_000.0;
+            interleaved[i * 2] = 0.25 * (t * 220.0 * std::f32::consts::TAU).sin();
+            interleaved[i * 2 + 1] = 0.25 * (t * 330.0 * std::f32::consts::TAU).cos();
+        }
+
+        unsafe extern "C" fn native_latents_cb(
+            user_data: *mut c_void,
+            audio: *const f32,
+            batch: usize,
+            channels: usize,
+            samples: usize,
+            latents_out: *mut f32,
+            latents_len: usize,
+            scales_out: *mut f32,
+            scales_len: usize,
+        ) -> i32 {
+            let encoder = &mut *(user_data as *mut crate::native_kernel::NativeEncodecEncoder);
+            let window_len = channels * samples;
+            let audio_slice = slice::from_raw_parts(audio, batch * window_len);
+            let windows: Vec<&[f32]> = (0..batch)
+                .map(|idx| &audio_slice[idx * window_len..(idx + 1) * window_len])
+                .collect();
+            let Ok(encoded) = encoder.encode_latents_batch_parallel(&windows) else {
+                return -1;
+            };
+            let latents_dst = slice::from_raw_parts_mut(latents_out, latents_len);
+            let scales_dst = slice::from_raw_parts_mut(scales_out, scales_len);
+            let per_chunk = latents_len / batch;
+            for (idx, (latents, scale)) in encoded.into_iter().enumerate() {
+                latents_dst[idx * per_chunk..(idx + 1) * per_chunk].copy_from_slice(&latents);
+                scales_dst[idx] = scale;
+            }
+            0
+        }
+
+        let bundle_c = CString::new(bundle_dir.to_str().unwrap()).unwrap();
+        let prev_version = encodec_rs_mlx_encode_bitstream_version();
+        assert!(encodec_rs_mlx_set_encode_bitstream_version(
+            crate::format::FINE_GRID_LM_BITSTREAM_VERSION
+        ));
+
+        let run = |batch_size: usize, enc: &mut crate::native_kernel::NativeEncodecEncoder| {
+            let res = unsafe {
+                encodec_rs_mlx_encode_ecdc_rdo_interleaved(
+                    bundle_c.as_ptr(),
+                    interleaved.as_ptr(),
+                    channels,
+                    frames,
+                    batch_size,
+                    1.0,
+                    4,
+                    embeddings.as_ptr(),
+                    embeddings.len(),
+                    norms.as_ptr(),
+                    norms.len(),
+                    rvq_dim,
+                    (enc as *mut crate::native_kernel::NativeEncodecEncoder).cast::<c_void>(),
+                    Some(native_latents_cb),
+                )
+            };
+            assert!(res.ok, "mlx RDO bridge failed");
+            let bytes = unsafe { slice::from_raw_parts(res.ptr, res.len).to_vec() };
+            unsafe { encodec_rs_mlx_free_bytes(res.ptr, res.len) };
+            bytes
+        };
+
+        let bytes_b1 = run(1, &mut encoder);
+        let bytes_b2 = run(2, &mut encoder);
+        assert!(encodec_rs_mlx_set_encode_bitstream_version(prev_version));
+        assert_eq!(bytes_b1, bytes_b2, "iOS batch=1 and macOS batch=2 RDO must be bit-identical");
+
+        // Verify the standard decoder decodes the MLX RDO stream cleanly.
+        let mut decoder = crate::native_kernel::NativeFrameCodec::from_bundle_dir(bundle_dir).unwrap();
+        let mut lm = PortableLmCodec::from_dir(bundle_dir).unwrap();
+        let decoded = crate::ecdc::decode_ecdc_with_batch_size(&mut decoder, &mut lm, &bytes_b1, 2)
+            .unwrap();
+        assert_eq!(decoded.metadata.audio_length, frames);
     }
 }

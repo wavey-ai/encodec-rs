@@ -171,6 +171,32 @@ public enum EncodecEcdcBitstreamVersion {
     }
 }
 
+/// Named rate-distortion presets matching `encodec-rs --rdo-preset`.
+public enum EncodecEcdcRdoPreset: Sendable {
+    /// Perceptual winner (`lambda=0.5, beam=4`): improves SNR/SI-SDR/Mel-LSD/MR-STFT while shrinking 6–7% vs `acv=5`.
+    case quality
+    /// Balanced compression (`lambda=1.0, beam=8`): ~11% smaller than `acv=5` (~17% vs `acv=2`) with higher SNR/SI-SDR.
+    case balanced
+    /// Maximum compression (`lambda=1.5, beam=8`): ~15% smaller than `acv=5` (~20% vs `acv=2`).
+    case compact
+
+    public var lambda: Float {
+        switch self {
+        case .quality: return 0.5
+        case .balanced: return 1.0
+        case .compact: return 1.5
+        }
+    }
+
+    public var beamWidth: Int {
+        switch self {
+        case .quality: return 4
+        case .balanced: return 8
+        case .compact: return 8
+        }
+    }
+}
+
 public protocol EncodecFrameBackend {
     var metadata: EncodecFrameMetadata { get }
 
@@ -310,6 +336,28 @@ public final class MLXEncodecFrameBackend: EncodecFrameBackend {
             return (encoded[0], encoded[1])
         }
         return try encoder.encodeFrame(audio: audio)
+    }
+
+    /// Runs the MLX encoder trunk up to the pre-RVQ latents `[batch, frameLength, rvqDim]`
+    /// and returns `(latents, scale)` for rate-distortion RVQ beam search.
+    public func encodeLatents(audio: MLXArray) throws -> (latents: MLXArray, scale: MLXArray) {
+        guard let encoder else {
+            throw EncodecMLXRuntimeError.unsupportedBundle(
+                "This Encodec runtime did not load its encoder."
+            )
+        }
+        return try encoder.encodeLatents(audio: audio)
+    }
+
+    /// Returns flattened RVQ codebook embeddings `[codebooks, entries, dim]`,
+    /// squared norms `[codebooks, entries]`, and latent dimension `dim`.
+    public func rvqTables() throws -> (embeddings: [Float], norms: [Float], dimension: Int) {
+        guard let encoder else {
+            throw EncodecMLXRuntimeError.unsupportedBundle(
+                "This Encodec runtime did not load its encoder."
+            )
+        }
+        return encoder.rvqTables()
     }
 
     public func decodeFrame(codes: MLXArray, scale: MLXArray) throws -> MLXArray {
@@ -657,6 +705,83 @@ public final class MLXEncodecNativePipeline {
         return EncodecNativeStreamResult(bytesWritten: result.len)
     }
 
+    /// Encodes interleaved audio with encoder-side rate-distortion RVQ beam
+    /// search (`min D + lambda * R`) pipelined between Metal and CPU cores.
+    public func encodeEcdcWithRdo(
+        samples: [Float],
+        channels: Int,
+        preset: EncodecEcdcRdoPreset = .quality,
+        frameBatchSize: Int = EncodecMLXRuntimeDefaults.frameBatchSize
+    ) throws -> Data {
+        try encodeEcdcWithRdo(
+            samples: samples,
+            channels: channels,
+            rdoLambda: preset.lambda,
+            rvqBeam: preset.beamWidth,
+            frameBatchSize: frameBatchSize
+        )
+    }
+
+    /// Encodes interleaved audio with explicit RDO `rdoLambda` and `rvqBeam`
+    /// parameters pipelined between Metal and CPU cores.
+    public func encodeEcdcWithRdo(
+        samples: [Float],
+        channels: Int,
+        rdoLambda: Float = 0.5,
+        rvqBeam: Int = 4,
+        frameBatchSize: Int = EncodecMLXRuntimeDefaults.frameBatchSize
+    ) throws -> Data {
+        guard channels > 0 else {
+            throw EncodecMLXRuntimeError.nativeBridge("channel count must be positive")
+        }
+        guard samples.count % channels == 0 else {
+            throw EncodecMLXRuntimeError.nativeBridge(
+                "interleaved sample count \(samples.count) is not divisible by \(channels) channels"
+            )
+        }
+
+        let tables = try backend.rvqTables()
+        let callbackBox = MLXNativeFrameCallbackBox(backend: backend)
+        let frames = samples.count / channels
+        let result = withExtendedLifetime(callbackBox) {
+            bundleURL.path.withCString { bundlePath in
+                samples.withUnsafeBufferPointer { sampleBuffer in
+                    tables.embeddings.withUnsafeBufferPointer { embedBuffer in
+                        tables.norms.withUnsafeBufferPointer { normBuffer in
+                            encodec_rs_mlx_encode_ecdc_rdo_interleaved(
+                                bundlePath,
+                                sampleBuffer.baseAddress,
+                                channels,
+                                frames,
+                                max(frameBatchSize, 1),
+                                rdoLambda,
+                                max(rvqBeam, 1),
+                                embedBuffer.baseAddress,
+                                embedBuffer.count,
+                                normBuffer.baseAddress,
+                                normBuffer.count,
+                                tables.dimension,
+                                Unmanaged.passUnretained(callbackBox).toOpaque(),
+                                mlxNativeEncodeLatentsCallback
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        guard result.ok else {
+            throw EncodecMLXRuntimeError.nativeBridge(
+                Self.bridgeError(result.error, callbackError: callbackBox.lastError)
+            )
+        }
+        guard let ptr = result.ptr else {
+            throw EncodecMLXRuntimeError.nativeBridge("native RDO encode returned a null buffer")
+        }
+        defer { encodec_rs_mlx_free_bytes(ptr, result.len) }
+        return Data(bytes: ptr, count: result.len)
+    }
+
     private static func consumeError(_ pointer: UnsafeMutablePointer<CChar>?) -> String {
         guard let pointer else {
             return "native bridge failed without an error message"
@@ -768,6 +893,45 @@ private func mlxCopyData(
 // `asyncEval` measures host-side graph traversal/submission. The following
 // synchronization bucket includes any outstanding device execution; neither is
 // presented as isolated GPU kernel time.
+private let mlxNativeEncodeLatentsCallback: EncodecRsMlxEncodeLatentsFn = { userData, audio, batch, channels, samples, latentsOut, latentsLen, scalesOut, scalesLen in
+    guard let userData, let audio, let latentsOut, let scalesOut else {
+        return -1
+    }
+
+    do {
+        let box = Unmanaged<MLXNativeFrameCallbackBox>.fromOpaque(userData).takeUnretainedValue()
+        let audioCount = batch * channels * samples
+        let audioArray = MLXArray(
+            UnsafeBufferPointer(start: audio, count: audioCount),
+            [batch, channels, samples]
+        )
+        let encoded = try box.backend.encodeLatents(audio: audioArray)
+        let latents = encoded.latents.asType(Float.self)
+        let scale = encoded.scale.asType(Float.self)
+        let latentData = latents.asData(access: .noCopyIfContiguous).data
+        let scaleData = scale.asData(access: .noCopyIfContiguous).data
+        let latentBytes = latentsLen * MemoryLayout<Float>.stride
+        let scaleBytes = scalesLen * MemoryLayout<Float>.stride
+        guard latentData.count == latentBytes, scaleData.count == scaleBytes else {
+            box.record(
+                "encode_latents callback produced \(latentData.count) latent bytes and \(scaleData.count) scale bytes, expected \(latentBytes) and \(scaleBytes)"
+            )
+            return -2
+        }
+        guard mlxCopyData(latentData, to: UnsafeMutableRawPointer(latentsOut), byteCount: latentBytes),
+              mlxCopyData(scaleData, to: UnsafeMutableRawPointer(scalesOut), byteCount: scaleBytes)
+        else {
+            box.record("encode_latents callback could not copy contiguous MLX output")
+            return -2
+        }
+        return 0
+    } catch {
+        let box = Unmanaged<MLXNativeFrameCallbackBox>.fromOpaque(userData).takeUnretainedValue()
+        box.record(error)
+        return -3
+    }
+}
+
 private let mlxNativeEncodeFrameCallback: EncodecRsMlxEncodeFrameFn = { userData, audio, batch, channels, samples, codesOut, codesLen, scalesOut, scalesLen in
     guard let userData, let audio, let codesOut, let scalesOut else {
         return -1
@@ -1049,6 +1213,35 @@ private struct MLXEncodecFrameEncoder {
         let embedding = try encoderNetwork(normalized)
         let codes = try residualVectorQuantizerEncode(embedding)
         return (codes, scale)
+    }
+
+    func encodeLatents(audio: MLXArray) throws -> (latents: MLXArray, scale: MLXArray) {
+        guard audio.shape.count == 3 else {
+            throw EncodecMLXRuntimeError.unsupportedBundle(
+                "MLX encode expected audio with shape [batch, channels, samples]."
+            )
+        }
+        guard audio.shape[1] == metadata.channels, audio.shape[2] > 0 else {
+            throw EncodecMLXRuntimeError.unsupportedBundle(
+                "MLX encode expected [batch, \(metadata.channels), samples>0] audio, got \(audio.shape)."
+            )
+        }
+
+        let (normalized, scale) = normalize(audio)
+        let embedding = try encoderNetwork(normalized)
+        // [batch, rvqDim, frameLength] -> [batch, frameLength, rvqDim]
+        return (embedding.transposed(0, 2, 1), scale)
+    }
+
+    func rvqTables() -> (embeddings: [Float], norms: [Float], dimension: Int) {
+        let dimension = quantizers.first?.codebook.shape[1] ?? 128
+        var embeddings: [Float] = []
+        var norms: [Float] = []
+        for quantizer in quantizers {
+            embeddings.append(contentsOf: quantizer.codebook.asType(Float.self).asArray(Float.self))
+            norms.append(contentsOf: quantizer.columnNorm.reshaped([-1]).asType(Float.self).asArray(Float.self))
+        }
+        return (embeddings, norms, dimension)
     }
 
     private func normalize(_ audio: MLXArray) -> (MLXArray, MLXArray) {

@@ -519,7 +519,9 @@ pub fn encode_rdo_lm_chunks_parallel(
     let count = chunks.len();
     let workers = if count <= 1 {
         1
-    } else if let Ok(value) = std::env::var("ENCODEC_RS_LM_THREADS") {
+    } else if let Ok(value) = std::env::var("ENCODEC_RS_LM_THREADS")
+        .or_else(|_| std::env::var("ENCODEC_RS_THREADS"))
+    {
         value.parse::<usize>().unwrap_or(count).clamp(1, count)
     } else {
         std::thread::available_parallelism()

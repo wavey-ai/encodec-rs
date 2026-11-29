@@ -1,5 +1,95 @@
 /* @ts-self-types="./encodec_rs.d.ts" */
 
+/**
+ * Assembles the encoder's model windows from a stream of decoded PCM.
+ *
+ * The encode-side mirror of `decode_ecdc_model_windows`. It owns the fixed
+ * context geometry — how far before an owned span a window starts, how many
+ * samples each window owns, and the planar channel layout the bundle kernel
+ * reads — so the caller only moves PCM. A window is planar
+ * `[channel][sample]`, exactly what `normalize_audio_planar_to_nhwc` expects.
+ *
+ * Handing the kernel interleaved samples is silent: the codes still shape up
+ * and the header still carries the right length, the encoder just describes
+ * the wrong audio. Keeping the layout here makes that impossible to get wrong
+ * on the JavaScript side.
+ */
+export class ProgrammeWindowCursor {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        ProgrammeWindowCursorFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_programmewindowcursor_free(ptr, 0);
+    }
+    /**
+     * Absolute frames of PCM pushed so far.
+     * @returns {number}
+     */
+    frameCount() {
+        const ret = wasm.programmewindowcursor_frameCount(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * @param {number} channels
+     * @param {number} model_samples
+     * @param {number} owned_samples
+     */
+    constructor(channels, model_samples, owned_samples) {
+        const ret = wasm.programmewindowcursor_new(channels, model_samples, owned_samples);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        this.__wbg_ptr = ret[0];
+        ProgrammeWindowCursorFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * Appends interleaved signed 16-bit PCM, converted and laid down at the
+     * model's channel count. Mono is duplicated rather than refused, the same
+     * rule the rest of the app uses.
+     * @param {Int16Array} pcm
+     * @param {number} source_channels
+     */
+    pushS16(pcm, source_channels) {
+        const ptr0 = passArray16ToWasm0(pcm, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.programmewindowcursor_pushS16(this.__wbg_ptr, ptr0, len0, source_channels);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * The absolute frame a window's context reaches to. Pump until the source
+     * has this many frames before asking for `index`.
+     * @param {number} index
+     * @returns {number}
+     */
+    requiredEndFrame(index) {
+        const ret = wasm.programmewindowcursor_requiredEndFrame(this.__wbg_ptr, index);
+        return ret >>> 0;
+    }
+    /**
+     * The planar model window for `index`, or nothing once the programme is
+     * behind it. Drops the PCM the next window no longer needs.
+     * @param {number} index
+     * @returns {Float32Array | undefined}
+     */
+    takeWindow(index) {
+        const ret = wasm.programmewindowcursor_takeWindow(this.__wbg_ptr, index);
+        let v1;
+        if (ret[0] !== 0) {
+            v1 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
+            wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        }
+        return v1;
+    }
+}
+if (Symbol.dispose) ProgrammeWindowCursor.prototype[Symbol.dispose] = ProgrammeWindowCursor.prototype.free;
+
 export class QuantizedLmChunkDecoder {
     __destroy_into_raw() {
         const ptr = this.__wbg_ptr;
@@ -26,18 +116,25 @@ export class QuantizedLmChunkDecoder {
         return ret >>> 0;
     }
     /**
+     * `bitstream_version` is the `acv` of the stream header the chunk came
+     * from. Omitted, it is `acv=2`. `acv=5` needs `extension`, the bundle's
+     * LM extension file.
      * @param {string} bundle_json
      * @param {Uint8Array} weights
      * @param {Uint8Array} payload
+     * @param {number | null} [bitstream_version]
+     * @param {Uint8Array | null} [extension]
      */
-    constructor(bundle_json, weights, payload) {
+    constructor(bundle_json, weights, payload, bitstream_version, extension) {
         const ptr0 = passStringToWasm0(bundle_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
         const ptr1 = passArray8ToWasm0(weights, wasm.__wbindgen_malloc);
         const len1 = WASM_VECTOR_LEN;
         const ptr2 = passArray8ToWasm0(payload, wasm.__wbindgen_malloc);
         const len2 = WASM_VECTOR_LEN;
-        const ret = wasm.quantizedlmchunkdecoder_new(ptr0, len0, ptr1, len1, ptr2, len2);
+        var ptr3 = isLikeNone(extension) ? 0 : passArray8ToWasm0(extension, wasm.__wbindgen_malloc);
+        var len3 = WASM_VECTOR_LEN;
+        const ret = wasm.quantizedlmchunkdecoder_new(ptr0, len0, ptr1, len1, ptr2, len2, isLikeNone(bitstream_version) ? 0xFFFFFF : bitstream_version, ptr3, len3);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }
@@ -128,16 +225,23 @@ export class QuantizedLmChunkEncoder {
         return ret >>> 0;
     }
     /**
+     * `bitstream_version` selects the entropy rules and must match the `acv`
+     * of the header this chunk is written under. Omitted, it is `acv=2`.
+     * `acv=5` needs `extension`, the bundle's LM extension file.
      * @param {string} bundle_json
      * @param {Uint8Array} weights
      * @param {number} scale
+     * @param {number | null} [bitstream_version]
+     * @param {Uint8Array | null} [extension]
      */
-    constructor(bundle_json, weights, scale) {
+    constructor(bundle_json, weights, scale, bitstream_version, extension) {
         const ptr0 = passStringToWasm0(bundle_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
         const ptr1 = passArray8ToWasm0(weights, wasm.__wbindgen_malloc);
         const len1 = WASM_VECTOR_LEN;
-        const ret = wasm.quantizedlmchunkencoder_new(ptr0, len0, ptr1, len1, scale);
+        var ptr2 = isLikeNone(extension) ? 0 : passArray8ToWasm0(extension, wasm.__wbindgen_malloc);
+        var len2 = WASM_VECTOR_LEN;
+        const ret = wasm.quantizedlmchunkencoder_new(ptr0, len0, ptr1, len1, scale, isLikeNone(bitstream_version) ? 0xFFFFFF : bitstream_version, ptr2, len2);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }
@@ -197,8 +301,11 @@ export class QuantizedLmPairedChunkEncoder {
      * @param {Uint8Array} primary_weights
      * @param {Uint8Array} derived_weights
      * @param {number} scale
+     * @param {number | null} [bitstream_version]
+     * @param {Uint8Array | null} [primary_extension]
+     * @param {Uint8Array | null} [derived_extension]
      */
-    constructor(primary_bundle_json, derived_bundle_json, primary_weights, derived_weights, scale) {
+    constructor(primary_bundle_json, derived_bundle_json, primary_weights, derived_weights, scale, bitstream_version, primary_extension, derived_extension) {
         const ptr0 = passStringToWasm0(primary_bundle_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
         const ptr1 = passStringToWasm0(derived_bundle_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
@@ -207,7 +314,11 @@ export class QuantizedLmPairedChunkEncoder {
         const len2 = WASM_VECTOR_LEN;
         const ptr3 = passArray8ToWasm0(derived_weights, wasm.__wbindgen_malloc);
         const len3 = WASM_VECTOR_LEN;
-        const ret = wasm.quantizedlmpairedchunkencoder_new(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, scale);
+        var ptr4 = isLikeNone(primary_extension) ? 0 : passArray8ToWasm0(primary_extension, wasm.__wbindgen_malloc);
+        var len4 = WASM_VECTOR_LEN;
+        var ptr5 = isLikeNone(derived_extension) ? 0 : passArray8ToWasm0(derived_extension, wasm.__wbindgen_malloc);
+        var len5 = WASM_VECTOR_LEN;
+        const ret = wasm.quantizedlmpairedchunkencoder_new(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, scale, isLikeNone(bitstream_version) ? 0xFFFFFF : bitstream_version, ptr4, len4, ptr5, len5);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }
@@ -226,8 +337,272 @@ export class QuantizedLmPairedChunkEncoder {
             throw takeFromExternrefTable0(ret[0]);
         }
     }
+    /**
+     * Accepts the frame encoder's codebook-major tensor and feeds every LM
+     * timestep in Rust. JavaScript should not own the codec's tensor layout.
+     * @param {Uint16Array} codes
+     * @param {number} frame_length
+     */
+    pushFrameCodes(codes, frame_length) {
+        const ptr0 = passArray16ToWasm0(codes, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.quantizedlmpairedchunkencoder_pushFrameCodes(this.__wbg_ptr, ptr0, len0, frame_length);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
 }
 if (Symbol.dispose) QuantizedLmPairedChunkEncoder.prototype[Symbol.dispose] = QuantizedLmPairedChunkEncoder.prototype.free;
+
+/**
+ * Reusable quantized LM session that parses weights (and optional `acv=5`
+ * extension) once and reuses all internal scratch allocations across chunks.
+ *
+ * Using one session per track eliminates copying and re-parsing 10–12 MB of
+ * static LM weights across the JS/WASM boundary on every chunk.
+ */
+export class QuantizedLmSession {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        QuantizedLmSessionFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_quantizedlmsession_free(ptr, 0);
+    }
+    /**
+     * @returns {number}
+     */
+    bitstream_version() {
+        const ret = wasm.quantizedlmsession_bitstream_version(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * Entropy-decodes one chunk payload into `[codebooks, frame_length]` codes
+     * (returned directly as a `Uint16Array`). Call [`lastScale`] afterward for
+     * the chunk's scale.
+     * @param {Uint8Array} payload
+     * @param {number} frame_length
+     * @returns {Uint16Array}
+     */
+    decodeChunkCodes(payload, frame_length) {
+        const ptr0 = passArray8ToWasm0(payload, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.quantizedlmsession_decodeChunkCodes(this.__wbg_ptr, ptr0, len0, frame_length);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v2 = getArrayU16FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 2, 2);
+        return v2;
+    }
+    /**
+     * Entropy-codes one frame `[codebooks, meta.frame_length]` as a framed
+     * CRC-32 ECDC chunk, resetting LM state without re-parsing weights.
+     * @param {number} scale
+     * @param {Uint16Array} codes
+     * @param {number} frame_length
+     * @returns {Uint8Array}
+     */
+    encodeChunk(scale, codes, frame_length) {
+        const ptr0 = passArray16ToWasm0(codes, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.quantizedlmsession_encodeChunk(this.__wbg_ptr, scale, ptr0, len0, frame_length);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v2;
+    }
+    /**
+     * @returns {number}
+     */
+    lastScale() {
+        const ret = wasm.quantizedlmsession_lastScale(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @returns {number}
+     */
+    lmWindowFrameLength() {
+        const ret = wasm.quantizedlmsession_lmWindowFrameLength(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * @param {string} bundle_json
+     * @param {Uint8Array} weights
+     * @param {number | null} [bitstream_version]
+     * @param {Uint8Array | null} [extension]
+     */
+    constructor(bundle_json, weights, bitstream_version, extension) {
+        const ptr0 = passStringToWasm0(bundle_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passArray8ToWasm0(weights, wasm.__wbindgen_malloc);
+        const len1 = WASM_VECTOR_LEN;
+        var ptr2 = isLikeNone(extension) ? 0 : passArray8ToWasm0(extension, wasm.__wbindgen_malloc);
+        var len2 = WASM_VECTOR_LEN;
+        const ret = wasm.quantizedlmsession_new(ptr0, len0, ptr1, len1, isLikeNone(bitstream_version) ? 0xFFFFFF : bitstream_version, ptr2, len2);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        this.__wbg_ptr = ret[0];
+        QuantizedLmSessionFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+}
+if (Symbol.dispose) QuantizedLmSession.prototype[Symbol.dispose] = QuantizedLmSession.prototype.free;
+
+/**
+ * Streaming overlap-add and guard crop for record decode.
+ *
+ * The decode-side counterpart of [`ProgrammeWindowCursor`]: the caller pushes
+ * decoded model windows, silent gap windows, and cached spans, and takes back
+ * only the owned PCM that can no longer change. All seam mathematics lives
+ * here, so the player cannot disagree with the encoder about the geometry.
+ */
+export class SeamCursor {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        SeamCursorFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_seamcursor_free(ptr, 0);
+    }
+    /**
+     * @param {number} start_frame
+     * @param {number} end_frame
+     * @param {Int16Array} interleaved
+     * @returns {boolean}
+     */
+    addCachedRange(start_frame, end_frame, interleaved) {
+        const ptr0 = passArray16ToWasm0(interleaved, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmseamcursor_addCachedRange(this.__wbg_ptr, start_frame, end_frame, ptr0, len0);
+        return ret !== 0;
+    }
+    /**
+     * @param {number} frame_index
+     * @param {Float32Array} window
+     */
+    addDecodedFrame(frame_index, window) {
+        const ptr0 = passArrayF32ToWasm0(window, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmseamcursor_addDecodedFrame(this.__wbg_ptr, frame_index, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * @param {number} frame_index
+     */
+    addSilentFrame(frame_index) {
+        const ret = wasm.wasmseamcursor_addSilentFrame(this.__wbg_ptr, frame_index);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * @param {number} next_frame_index
+     * @returns {SeamEmit}
+     */
+    emitAfterBatch(next_frame_index) {
+        const ret = wasm.wasmseamcursor_emitAfterBatch(this.__wbg_ptr, next_frame_index);
+        return SeamEmit.__wrap(ret);
+    }
+    /**
+     * @returns {SeamEmit}
+     */
+    flush() {
+        const ret = wasm.wasmseamcursor_flush(this.__wbg_ptr);
+        return SeamEmit.__wrap(ret);
+    }
+    /**
+     * @param {number} channels
+     * @param {number} model_samples
+     * @param {number} owned_samples
+     * @param {number} audio_length
+     * @param {number} frame_count
+     * @param {boolean} retain_full
+     */
+    constructor(channels, model_samples, owned_samples, audio_length, frame_count, retain_full) {
+        const ret = wasm.wasmseamcursor_new(channels, model_samples, owned_samples, audio_length, frame_count, retain_full);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        this.__wbg_ptr = ret[0];
+        SeamCursorFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * @returns {Int16Array}
+     */
+    resultPcm() {
+        const ret = wasm.wasmseamcursor_resultPcm(this.__wbg_ptr);
+        var v1 = getArrayI16FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 2, 2);
+        return v1;
+    }
+    /**
+     * @returns {boolean}
+     */
+    retainsFullPcm() {
+        const ret = wasm.wasmseamcursor_retainsFullPcm(this.__wbg_ptr);
+        return ret !== 0;
+    }
+}
+if (Symbol.dispose) SeamCursor.prototype[Symbol.dispose] = SeamCursor.prototype.free;
+
+/**
+ * The owned PCM a [`SeamCursor`] just made final, ready for JavaScript.
+ *
+ * Segments are triples `(chunkIndex, startFrame, endFrame)`; the PCM is
+ * planar and concatenated per segment, so a segment's channel `c` samples are
+ * at `pcm[offset + c * (end - start) ..],` with the offset advanced by
+ * `channels * (end - start)` after each segment.
+ */
+export class SeamEmit {
+    static __wrap(ptr) {
+        const obj = Object.create(SeamEmit.prototype);
+        obj.__wbg_ptr = ptr;
+        SeamEmitFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        SeamEmitFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_seamemit_free(ptr, 0);
+    }
+    /**
+     * @returns {Int16Array}
+     */
+    takePcm() {
+        const ret = wasm.seamemit_takePcm(this.__wbg_ptr);
+        var v1 = getArrayI16FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 2, 2);
+        return v1;
+    }
+    /**
+     * @returns {Uint32Array}
+     */
+    takeSegments() {
+        const ret = wasm.seamemit_takeSegments(this.__wbg_ptr);
+        var v1 = getArrayU32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+}
+if (Symbol.dispose) SeamEmit.prototype[Symbol.dispose] = SeamEmit.prototype.free;
 
 /**
  * @param {string} bundle_json
@@ -372,6 +747,7 @@ export function lmEcdcChunk(payload) {
 }
 
 /**
+ * Entropy-codes one frame as an `acv=2` chunk.
  * @param {string} bundle_json
  * @param {Uint8Array} weights
  * @param {number} scale
@@ -396,16 +772,52 @@ export function lmEcdcChunkFromFrame(bundle_json, weights, scale, codes, frame_l
 }
 
 /**
+ * Entropy-codes one frame as a chunk of the given entropy version, which
+ * must be the `acv` of the header the chunk is written under. `acv=5` needs
+ * `extension`, the bundle's LM extension file.
+ * @param {string} bundle_json
+ * @param {Uint8Array} weights
+ * @param {number} scale
+ * @param {Uint16Array} codes
+ * @param {number} frame_length
+ * @param {number} bitstream_version
+ * @param {Uint8Array | null} [extension]
+ * @returns {Uint8Array}
+ */
+export function lmEcdcChunkFromFrameWithBitstreamVersion(bundle_json, weights, scale, codes, frame_length, bitstream_version, extension) {
+    const ptr0 = passStringToWasm0(bundle_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passArray8ToWasm0(weights, wasm.__wbindgen_malloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ptr2 = passArray16ToWasm0(codes, wasm.__wbindgen_malloc);
+    const len2 = WASM_VECTOR_LEN;
+    var ptr3 = isLikeNone(extension) ? 0 : passArray8ToWasm0(extension, wasm.__wbindgen_malloc);
+    var len3 = WASM_VECTOR_LEN;
+    const ret = wasm.lmEcdcChunkFromFrameWithBitstreamVersion(ptr0, len0, ptr1, len1, scale, ptr2, len2, frame_length, bitstream_version, ptr3, len3);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v5 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v5;
+}
+
+/**
+ * Splits a stream into its chunks. Without `versioned`, only `acv=2` streams
+ * are accepted, so a caller that builds chunk decoders without a version
+ * fails loudly instead of decoding wrong codes. A caller that passes
+ * `metadata.acv` to each `QuantizedLmChunkDecoder` sets `versioned` to true.
  * @param {string} bundle_json
  * @param {Uint8Array} payload
+ * @param {boolean | null} [versioned]
  * @returns {any}
  */
-export function lmEcdcDecodeChunks(bundle_json, payload) {
+export function lmEcdcDecodeChunks(bundle_json, payload, versioned) {
     const ptr0 = passStringToWasm0(bundle_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
     const len0 = WASM_VECTOR_LEN;
     const ptr1 = passArray8ToWasm0(payload, wasm.__wbindgen_malloc);
     const len1 = WASM_VECTOR_LEN;
-    const ret = wasm.lmEcdcDecodeChunks(ptr0, len0, ptr1, len1);
+    const ret = wasm.lmEcdcDecodeChunks(ptr0, len0, ptr1, len1, isLikeNone(versioned) ? 0xFFFFFF : versioned ? 1 : 0);
     if (ret[2]) {
         throw takeFromExternrefTable0(ret[1]);
     }
@@ -611,6 +1023,9 @@ function __wbg_get_imports() {
     };
 }
 
+const ProgrammeWindowCursorFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_programmewindowcursor_free(ptr, 1));
 const QuantizedLmChunkDecoderFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_quantizedlmchunkdecoder_free(ptr, 1));
@@ -620,15 +1035,34 @@ const QuantizedLmChunkEncoderFinalization = (typeof FinalizationRegistry === 'un
 const QuantizedLmPairedChunkEncoderFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_quantizedlmpairedchunkencoder_free(ptr, 1));
+const QuantizedLmSessionFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_quantizedlmsession_free(ptr, 1));
+const SeamEmitFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_seamemit_free(ptr, 1));
+const SeamCursorFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_seamcursor_free(ptr, 1));
 
 function getArrayF32FromWasm0(ptr, len) {
     ptr = ptr >>> 0;
     return getFloat32ArrayMemory0().subarray(ptr / 4, ptr / 4 + len);
 }
 
+function getArrayI16FromWasm0(ptr, len) {
+    ptr = ptr >>> 0;
+    return getInt16ArrayMemory0().subarray(ptr / 2, ptr / 2 + len);
+}
+
 function getArrayU16FromWasm0(ptr, len) {
     ptr = ptr >>> 0;
     return getUint16ArrayMemory0().subarray(ptr / 2, ptr / 2 + len);
+}
+
+function getArrayU32FromWasm0(ptr, len) {
+    ptr = ptr >>> 0;
+    return getUint32ArrayMemory0().subarray(ptr / 4, ptr / 4 + len);
 }
 
 function getArrayU8FromWasm0(ptr, len) {
@@ -652,6 +1086,14 @@ function getFloat32ArrayMemory0() {
     return cachedFloat32ArrayMemory0;
 }
 
+let cachedInt16ArrayMemory0 = null;
+function getInt16ArrayMemory0() {
+    if (cachedInt16ArrayMemory0 === null || cachedInt16ArrayMemory0.byteLength === 0) {
+        cachedInt16ArrayMemory0 = new Int16Array(wasm.memory.buffer);
+    }
+    return cachedInt16ArrayMemory0;
+}
+
 function getStringFromWasm0(ptr, len) {
     return decodeText(ptr >>> 0, len);
 }
@@ -662,6 +1104,14 @@ function getUint16ArrayMemory0() {
         cachedUint16ArrayMemory0 = new Uint16Array(wasm.memory.buffer);
     }
     return cachedUint16ArrayMemory0;
+}
+
+let cachedUint32ArrayMemory0 = null;
+function getUint32ArrayMemory0() {
+    if (cachedUint32ArrayMemory0 === null || cachedUint32ArrayMemory0.byteLength === 0) {
+        cachedUint32ArrayMemory0 = new Uint32Array(wasm.memory.buffer);
+    }
+    return cachedUint32ArrayMemory0;
 }
 
 let cachedUint8ArrayMemory0 = null;
@@ -776,7 +1226,9 @@ function __wbg_finalize_init(instance, module) {
     wasmModule = module;
     cachedDataViewMemory0 = null;
     cachedFloat32ArrayMemory0 = null;
+    cachedInt16ArrayMemory0 = null;
     cachedUint16ArrayMemory0 = null;
+    cachedUint32ArrayMemory0 = null;
     cachedUint8ArrayMemory0 = null;
     wasm.__wbindgen_start();
     return wasm;
