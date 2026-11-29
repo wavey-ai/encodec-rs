@@ -22,6 +22,8 @@ pub use crate::format::{
     DEFAULT_FP_SCALE, DEFAULT_MIN_RANGE, FINE_GRID_LM_BITSTREAM_VERSION,
     QUANTIZED_LM_BITSTREAM_VERSION,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::frame_coding::{decode_frame_step, encode_frame_step};
 use crate::frame_coding::{
     finish_chunk_payload, pull_conditioned_frame, push_conditioned_frame, FrameCodingScratch,
     SameFrameModel,
@@ -74,6 +76,15 @@ pub trait LmCodec {
     /// Hash of the weights of the prepared entropy model.
     fn prepared_lm_hash(&self) -> Option<&str> {
         self.bitstream_lm_hash()
+    }
+
+    /// Returns a shared handle to the prepared quantized LM weights when this
+    /// runtime supports chunk-parallel entropy coding across CPU threads.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn prepared_weights_arc(
+        &self,
+    ) -> Option<std::sync::Arc<crate::quantized_lm::QuantizedLmWeights>> {
+        None
     }
 
     /// Whether the prepared entropy model conditions each codebook on the
@@ -1111,7 +1122,7 @@ fn encode_ecdc_segment_batch_impl(
     let encoded_frame_length = code_shape[2];
     let parameters = entropy_parameters(lm_codec.metadata(), lm_codec.bitstream_version())?;
 
-    for (segment_index, frame_length) in frame_lengths.iter().copied().enumerate() {
+    for frame_length in frame_lengths.iter().copied() {
         if frame_length == 0 || frame_length > encoded_frame_length {
             bail!(
                 "segment frame length {} is out of range for encoded frame length {}",
@@ -1119,6 +1130,34 @@ fn encode_ecdc_segment_batch_impl(
                 encoded_frame_length
             );
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if frame_lengths.len() > 1 {
+            lm_codec.prepare_bitstream_version(lm_codec.bitstream_version())?;
+            if let Some(weights_arc) = lm_codec.prepared_weights_arc() {
+                let meta = lm_codec.metadata().clone();
+                let payloads = encode_lm_chunks_parallel(
+                    &weights_arc,
+                    &meta,
+                    &codes_full,
+                    &scales,
+                    frame_lengths,
+                    parameters,
+                    1.0,
+                )?;
+                for payload in payloads {
+                    let mut encoded_chunk = Vec::new();
+                    write_chunk(&mut encoded_chunk, &payload, chunk_crc)?;
+                    emit(&encoded_chunk)?;
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    for (segment_index, frame_length) in frame_lengths.iter().copied().enumerate() {
         let mut encoded_chunk = Vec::new();
         let payload = encode_lm_chunk_payload_with_scratch(
             lm_codec,
@@ -1342,51 +1381,141 @@ where
         scale: Array2<f32>,
     }
 
-    let mut pending = Vec::with_capacity(raw_chunks.len());
-    let mut entropy_scratch = LmEntropyScratch::default();
-    for (window_index, (offset, chunk)) in starts.into_iter().zip(raw_chunks).enumerate() {
-        let owned_len = (info.metadata.audio_length - offset).min(info.chunk_layout.stride);
-        let decode_len = if context.is_some() {
-            info.chunk_layout.samples
-        } else {
-            owned_len
-        };
-        let frame_length = if context.is_some() {
-            info.metadata
-                .lm_frame_length
-                .filter(|value| *value > 0)
-                .unwrap_or(bundle_meta.frame_length)
-        } else {
-            ecdc_lm_frame_length(
-                &info.metadata,
+    struct ChunkPlan {
+        window_index: usize,
+        offset: usize,
+        owned_len: usize,
+        decode_len: usize,
+        frame_length: usize,
+        chunk: Vec<u8>,
+    }
+
+    let plans: Vec<ChunkPlan> = starts
+        .into_iter()
+        .zip(raw_chunks)
+        .enumerate()
+        .map(|(window_index, (offset, chunk))| {
+            let owned_len = (info.metadata.audio_length - offset).min(info.chunk_layout.stride);
+            let decode_len = if context.is_some() {
+                info.chunk_layout.samples
+            } else {
+                owned_len
+            };
+            let frame_length = if context.is_some() {
+                info.metadata
+                    .lm_frame_length
+                    .filter(|value| *value > 0)
+                    .unwrap_or(bundle_meta.frame_length)
+            } else {
+                ecdc_lm_frame_length(
+                    &info.metadata,
+                    owned_len,
+                    bundle_meta.segment_samples,
+                    bundle_meta.frame_length,
+                )
+            };
+            ChunkPlan {
+                window_index,
+                offset,
                 owned_len,
-                bundle_meta.segment_samples,
-                bundle_meta.frame_length,
-            )
-        };
-        let (codes, scale) = decode_lm_chunk_codes_with_scratch(
-            lm_codec,
-            &bundle_meta,
-            &chunk,
-            frame_length,
-            parameters,
-            info.metadata.lm_tau.unwrap_or(1.0) as f64,
-            &mut entropy_scratch,
-        )?;
-        pending.push(PendingWindow {
-            window_index,
-            offset,
-            owned_len,
-            decode_len,
-            frame_length,
-            codes,
-            scale,
-        });
-        on_progress(
-            EcdcDecodeProgressStage::Entropy,
-            window_index + 1,
-            info.window_count,
-        )?;
+                decode_len,
+                frame_length,
+                chunk,
+            }
+        })
+        .collect();
+
+    let lm_tau = info.metadata.lm_tau.unwrap_or(1.0) as f64;
+    let mut pending = Vec::with_capacity(plans.len());
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let parallel_weights = if plans.len() > 1 {
+        lm_codec.prepared_weights_arc()
+    } else {
+        None
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(weights_arc) = parallel_weights {
+        let jobs: Vec<(&[u8], usize)> = plans
+            .iter()
+            .map(|p| (p.chunk.as_slice(), p.frame_length))
+            .collect();
+        let decoded_chunks =
+            decode_lm_chunks_parallel(&weights_arc, &bundle_meta, &jobs, parameters, lm_tau)?;
+        for (plan, (codes, scale)) in plans.into_iter().zip(decoded_chunks) {
+            pending.push(PendingWindow {
+                window_index: plan.window_index,
+                offset: plan.offset,
+                owned_len: plan.owned_len,
+                decode_len: plan.decode_len,
+                frame_length: plan.frame_length,
+                codes,
+                scale,
+            });
+            on_progress(
+                EcdcDecodeProgressStage::Entropy,
+                plan.window_index + 1,
+                info.window_count,
+            )?;
+        }
+    } else {
+        let mut entropy_scratch = LmEntropyScratch::default();
+        for plan in plans {
+            let (codes, scale) = decode_lm_chunk_codes_with_scratch(
+                lm_codec,
+                &bundle_meta,
+                &plan.chunk,
+                plan.frame_length,
+                parameters,
+                lm_tau,
+                &mut entropy_scratch,
+            )?;
+            pending.push(PendingWindow {
+                window_index: plan.window_index,
+                offset: plan.offset,
+                owned_len: plan.owned_len,
+                decode_len: plan.decode_len,
+                frame_length: plan.frame_length,
+                codes,
+                scale,
+            });
+            on_progress(
+                EcdcDecodeProgressStage::Entropy,
+                plan.window_index + 1,
+                info.window_count,
+            )?;
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut entropy_scratch = LmEntropyScratch::default();
+        for plan in plans {
+            let (codes, scale) = decode_lm_chunk_codes_with_scratch(
+                lm_codec,
+                &bundle_meta,
+                &plan.chunk,
+                plan.frame_length,
+                parameters,
+                lm_tau,
+                &mut entropy_scratch,
+            )?;
+            pending.push(PendingWindow {
+                window_index: plan.window_index,
+                offset: plan.offset,
+                owned_len: plan.owned_len,
+                decode_len: plan.decode_len,
+                frame_length: plan.frame_length,
+                codes,
+                scale,
+            });
+            on_progress(
+                EcdcDecodeProgressStage::Entropy,
+                plan.window_index + 1,
+                info.window_count,
+            )?;
+        }
     }
 
     let batch_limit = frame_batch_size.max(1);
@@ -1452,6 +1581,230 @@ where
         batch_start = batch_end;
     }
     Ok(info)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn lm_parallel_worker_count(jobs: usize) -> usize {
+    if jobs <= 1 {
+        return 1;
+    }
+    if let Ok(value) = std::env::var("ENCODEC_RS_LM_THREADS") {
+        if let Ok(parsed) = value.parse::<usize>() {
+            return parsed.clamp(1, jobs);
+        }
+    }
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(jobs)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn encode_lm_chunks_parallel(
+    weights: &std::sync::Arc<crate::quantized_lm::QuantizedLmWeights>,
+    meta: &FrameBundleMetadata,
+    codes: &Array3<i64>,
+    scales: &Array2<f32>,
+    frame_lengths: &[usize],
+    parameters: EntropyParameters,
+    lm_tau: f64,
+) -> Result<Vec<Vec<u8>>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    let count = frame_lengths.len();
+    let workers = lm_parallel_worker_count(count);
+    let next_job = AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<Result<Vec<u8>>>>> =
+        Mutex::new((0..count).map(|_| None).collect());
+
+    let probability = ProbabilityParameters {
+        tau: lm_tau,
+        logit_step: parameters.logit_step,
+        fp_scale: parameters.fp_scale,
+    };
+    let cardinality = meta.lm_cardinality();
+    let codebooks = meta.num_codebooks;
+    let lm_window_frame_length = weights.frame_length.max(1);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let mut lm = crate::quantized_lm::QuantizedLm::from_arc(std::sync::Arc::clone(
+                    weights,
+                ));
+                let mut state = lm.initial_state();
+                let mut probability_scratch = ProbabilityScratch::default();
+                let mut cdf_scratch = CdfScratch::default();
+                let mut frame_scratch = FrameCodingScratch::default();
+                let mut input_symbols = vec![0_usize; codebooks];
+                let mut symbols = vec![0_usize; codebooks];
+
+                loop {
+                    let index = next_job.fetch_add(1, Ordering::Relaxed);
+                    if index >= count {
+                        break;
+                    }
+                    let frame_length = frame_lengths[index];
+                    let outcome = (|| -> Result<Vec<u8>> {
+                        if frame_length > lm_window_frame_length {
+                            bail!(
+                                "chunk frame length {frame_length} exceeds LM positional capacity {lm_window_frame_length}"
+                            );
+                        }
+                        lm.reset_state(&mut state);
+                        input_symbols.fill(0);
+                        let mut payload = Vec::new();
+                        if meta.normalize {
+                            payload.extend_from_slice(&scales[[index, 0]].to_be_bytes());
+                        }
+                        let mut encoder = ArithmeticEncoder::new(ARITHMETIC_TOTAL_RANGE_BITS)?;
+                        for t in 0..frame_length {
+                            for codebook in 0..codebooks {
+                                let value = codes[[index, codebook, t]];
+                                if value < 0 {
+                                    bail!("code symbol must be non-negative, got {value}");
+                                }
+                                symbols[codebook] = value as usize;
+                            }
+                            encode_frame_step(
+                                &mut lm,
+                                &mut state,
+                                &input_symbols,
+                                &symbols,
+                                cardinality,
+                                probability,
+                                parameters.min_range,
+                                &mut encoder,
+                                &mut frame_scratch,
+                                &mut probability_scratch,
+                                &mut cdf_scratch,
+                            )?;
+                            for (dst, symbol) in input_symbols.iter_mut().zip(symbols.iter().copied()) {
+                                *dst = symbol + 1;
+                            }
+                        }
+                        finish_chunk_payload(&mut encoder, parameters.ending, &mut payload);
+                        Ok(payload)
+                    })();
+                    results.lock().expect("parallel encode lock")[index] = Some(outcome);
+                }
+            });
+        }
+    });
+
+    let mut out = Vec::with_capacity(count);
+    for slot in results.into_inner().expect("parallel encode lock") {
+        out.push(slot.expect("chunk encoded")?);
+    }
+    Ok(out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_lm_chunks_parallel(
+    weights: &std::sync::Arc<crate::quantized_lm::QuantizedLmWeights>,
+    meta: &FrameBundleMetadata,
+    jobs: &[(&[u8], usize)],
+    parameters: EntropyParameters,
+    lm_tau: f64,
+) -> Result<Vec<(Array3<i64>, Array2<f32>)>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    let count = jobs.len();
+    let workers = lm_parallel_worker_count(count);
+    let next_job = AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<Result<(Array3<i64>, Array2<f32>)>>>> =
+        Mutex::new((0..count).map(|_| None).collect());
+
+    let probability = ProbabilityParameters {
+        tau: lm_tau,
+        logit_step: parameters.logit_step,
+        fp_scale: parameters.fp_scale,
+    };
+    let cardinality = meta.lm_cardinality();
+    let codebooks = meta.num_codebooks;
+    let lm_window_frame_length = weights.frame_length.max(1);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let mut lm = crate::quantized_lm::QuantizedLm::from_arc(std::sync::Arc::clone(
+                    weights,
+                ));
+                let mut state = lm.initial_state();
+                let mut probability_scratch = ProbabilityScratch::default();
+                let mut cdf_scratch = CdfScratch::default();
+                let mut frame_scratch = FrameCodingScratch::default();
+                let mut input_symbols = vec![0_usize; codebooks];
+                let mut symbols = vec![0_usize; codebooks];
+
+                loop {
+                    let index = next_job.fetch_add(1, Ordering::Relaxed);
+                    if index >= count {
+                        break;
+                    }
+                    let (chunk_payload, frame_length) = jobs[index];
+                    let outcome = (|| -> Result<(Array3<i64>, Array2<f32>)> {
+                        if frame_length > lm_window_frame_length {
+                            bail!(
+                                "chunk frame length {frame_length} exceeds LM positional capacity {lm_window_frame_length}"
+                            );
+                        }
+                        lm.reset_state(&mut state);
+                        input_symbols.fill(0);
+                        let mut cursor = Cursor::new(chunk_payload);
+                        let scale_value = if meta.normalize {
+                            let bytes = read_exactly(&mut cursor, 4)?;
+                            f32::from_be_bytes(bytes.try_into().expect("slice length"))
+                        } else {
+                            1.0_f32
+                        };
+                        let remaining = chunk_payload
+                            .len()
+                            .saturating_sub(cursor.position() as usize);
+                        let encoded = read_exactly(&mut cursor, remaining)?;
+                        let mut decoder = ArithmeticDecoder::new_with_ending(
+                            encoded,
+                            ARITHMETIC_TOTAL_RANGE_BITS,
+                            parameters.ending,
+                        )?;
+                        let mut codes = Array3::<i64>::zeros((1, codebooks, frame_length));
+                        for t in 0..frame_length {
+                            decode_frame_step(
+                                &mut lm,
+                                &mut state,
+                                &input_symbols,
+                                cardinality,
+                                probability,
+                                parameters.min_range,
+                                &mut decoder,
+                                &mut frame_scratch,
+                                &mut probability_scratch,
+                                &mut cdf_scratch,
+                                &mut symbols,
+                            )?;
+                            for codebook in 0..codebooks {
+                                let symbol = symbols[codebook];
+                                codes[[0, codebook, t]] = symbol as i64;
+                                input_symbols[codebook] = symbol + 1;
+                            }
+                        }
+                        let mut scale = Array2::<f32>::zeros((1, 1));
+                        scale[[0, 0]] = scale_value;
+                        Ok((codes, scale))
+                    })();
+                    results.lock().expect("parallel decode lock")[index] = Some(outcome);
+                }
+            });
+        }
+    });
+
+    let mut out = Vec::with_capacity(count);
+    for slot in results.into_inner().expect("parallel decode lock") {
+        out.push(slot.expect("chunk decoded")?);
+    }
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]

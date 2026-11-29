@@ -205,6 +205,14 @@ export function createEncodecEcdcRuntime({
     return cachedEncoderPromise;
   }
 
+  function freeJobLmSessions(state) {
+    if (!state?.lmSessions) return;
+    for (const session of state.lmSessions.values()) {
+      session.free();
+    }
+    state.lmSessions.clear();
+  }
+
   function getJobState(sessionKey) {
     const key = String(sessionKey || "default");
     let state = encodeJobState.get(key);
@@ -216,6 +224,7 @@ export function createEncodecEcdcRuntime({
         bundleRoot: "",
         lmWeights: null,
         lmExtension: null,
+        lmSessions: new Map(),
       };
       encodeJobState.set(key, state);
     }
@@ -223,7 +232,10 @@ export function createEncodecEcdcRuntime({
   }
 
   function releaseJobState(sessionKey) {
-    return encodeJobState.delete(String(sessionKey || "default"));
+    const key = String(sessionKey || "default");
+    const state = encodeJobState.get(key);
+    freeJobLmSessions(state);
+    return encodeJobState.delete(key);
   }
 
   function updateJobState(state, data, encodecModule) {
@@ -231,14 +243,17 @@ export function createEncodecEcdcRuntime({
       state.bundleRoot = data.bundleRoot.replace(/\/?$/, "");
     }
     if (data.bundleJson) {
+      freeJobLmSessions(state);
       state.bundleJson = data.bundleJson;
       state.bundleConfig = JSON.parse(data.bundleJson);
       state.bundleMeta = encodecModule.bundleMetadata(data.bundleJson);
     }
     if (data.lmWeights) {
+      freeJobLmSessions(state);
       state.lmWeights = normalizeBytes(data.lmWeights, "lmWeights");
     }
     if (data.lmExtension) {
+      freeJobLmSessions(state);
       state.lmExtension = normalizeBytes(data.lmExtension, "lmExtension");
     }
   }
@@ -294,8 +309,26 @@ export function createEncodecEcdcRuntime({
     }
     const scale = Number.isFinite(encoded.scale) ? encoded.scale : 1;
     const codes = toU16Codes(encoded.codes, data.segmentIndex);
+    const version = data.bitstreamVersion === undefined ? 2 : data.bitstreamVersion;
+    if (version === 5 && !state.lmExtension?.byteLength) {
+      throw new Error(
+        "lmExtension was not provided for this encode job; acv=5 needs the bundle's lm_extension_weight_model file.",
+      );
+    }
     let chunk;
-    if (data.bitstreamVersion === undefined || data.bitstreamVersion === 2) {
+    if (typeof encodecModule.QuantizedLmSession === "function") {
+      let session = state.lmSessions.get(version);
+      if (!session) {
+        session = new encodecModule.QuantizedLmSession(
+          state.bundleJson,
+          state.lmWeights,
+          version,
+          version === 5 ? state.lmExtension : undefined,
+        );
+        state.lmSessions.set(version, session);
+      }
+      chunk = session.encodeChunk(scale, codes, data.segmentFrameLength);
+    } else if (version === 2) {
       chunk = encodecModule.lmEcdcChunkFromFrame(
         state.bundleJson,
         state.lmWeights,
@@ -306,12 +339,7 @@ export function createEncodecEcdcRuntime({
     } else {
       if (typeof encodecModule.lmEcdcChunkFromFrameWithBitstreamVersion !== "function") {
         throw new Error(
-          `This encodec-rs WASM build cannot write acv=${data.bitstreamVersion}. Rebuild the fixed bundles.`,
-        );
-      }
-      if (data.bitstreamVersion === 5 && !state.lmExtension?.byteLength) {
-        throw new Error(
-          "lmExtension was not provided for this encode job; acv=5 needs the bundle's lm_extension_weight_model file.",
+          `This encodec-rs WASM build cannot write acv=${version}. Rebuild the fixed bundles.`,
         );
       }
       chunk = encodecModule.lmEcdcChunkFromFrameWithBitstreamVersion(
@@ -320,7 +348,7 @@ export function createEncodecEcdcRuntime({
         scale,
         codes,
         data.segmentFrameLength,
-        data.bitstreamVersion,
+        version,
         state.lmExtension ?? undefined,
       );
     }

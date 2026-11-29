@@ -386,6 +386,12 @@ impl LmCodec for PortableLmCodec {
             .map(|loaded| loaded.hash.as_str())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn prepared_weights_arc(&self) -> Option<std::sync::Arc<QuantizedLmWeights>> {
+        self.loaded(self.prepared_version)
+            .map(|loaded| loaded.lm.weights_arc())
+    }
+
     fn has_same_frame_term(&self) -> bool {
         self.loaded(self.prepared_version)
             .is_some_and(|loaded| loaded.lm.has_same_frame_term())

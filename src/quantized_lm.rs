@@ -1,6 +1,6 @@
 use anyhow::{bail, Result};
 use sha2::{Digest, Sha256};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crate::fp_env::Ieee754Guard;
 use crate::metadata::FrameBundleMetadata;
@@ -112,7 +112,7 @@ struct LayerState {
 
 #[derive(Debug)]
 pub struct QuantizedLm {
-    weights: QuantizedLmWeights,
+    weights: Arc<QuantizedLmWeights>,
     scratch: QuantizedLmScratch,
     paired_scratch: Option<Box<QuantizedLmScratch>>,
     same_frame_scratch: SameFrameScratch,
@@ -506,6 +506,10 @@ fn transformer_layer_bits_equal(
 
 impl QuantizedLm {
     pub fn new(weights: QuantizedLmWeights) -> Self {
+        Self::from_arc(Arc::new(weights))
+    }
+
+    pub fn from_arc(weights: Arc<QuantizedLmWeights>) -> Self {
         Self {
             weights,
             scratch: QuantizedLmScratch::default(),
@@ -516,6 +520,10 @@ impl QuantizedLm {
 
     pub fn weights(&self) -> &QuantizedLmWeights {
         &self.weights
+    }
+
+    pub fn weights_arc(&self) -> Arc<QuantizedLmWeights> {
+        Arc::clone(&self.weights)
     }
 
     /// See [`QuantizedLmWeights::has_same_frame_term`].
@@ -1363,6 +1371,28 @@ fn quantized_linear_part_pair_with_input(
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    {
+        if x86_64_avx2_enabled() {
+            // SAFETY: `x86_64_avx2_enabled` checked CPU AVX2 support; the helper
+            // checks four-row tiles and 16-column vectors before unaligned loads.
+            unsafe {
+                quantized_linear_part_pair_avx2(
+                    &primary_input_q.values,
+                    primary_scale,
+                    &derived_input_q.values,
+                    derived_scale,
+                    weight,
+                    bias,
+                    row_offset,
+                    primary_out,
+                    derived_out,
+                );
+            }
+            return;
+        }
+    }
+
     #[cfg(all(
         not(target_arch = "aarch64"),
         not(all(target_arch = "wasm32", target_feature = "simd128"))
@@ -1436,6 +1466,25 @@ fn quantized_linear_part_with_input(
         // remaining rows and columns with the checked one-row path.
         unsafe {
             quantized_linear_part_aarch64(input_q, input_scale, weight, bias, row_offset, out);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if x86_64_avx2_enabled() {
+            // SAFETY: `x86_64_avx2_enabled` checked CPU AVX2 support; the helper
+            // checks eight-row tiles and 16-column vectors before unaligned loads.
+            unsafe {
+                quantized_linear_part_avx2(
+                    &input_q.values,
+                    input_scale,
+                    weight,
+                    bias,
+                    row_offset,
+                    out,
+                );
+            }
+            return;
         }
     }
 
@@ -1568,6 +1617,31 @@ fn accumulate_rows(
                         dot_i8_i16_aarch64(&weights[start..start + cols], &input_q.values);
                 }
             }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if x86_64_avx2_enabled() {
+            // SAFETY: `x86_64_avx2_enabled` checked CPU AVX2 support; the helpers
+            // check full tile and vector bounds before unaligned loads.
+            unsafe {
+                if out.len() == 8 {
+                    out.copy_from_slice(&dot_i8_i16_8_rows_avx2(
+                        weights,
+                        first_row,
+                        cols,
+                        &input_q.values,
+                    ));
+                } else {
+                    for (lane, accumulator) in out.iter_mut().enumerate() {
+                        let start = (first_row + lane) * cols;
+                        *accumulator =
+                            dot_i8_i16_avx2(&weights[start..start + cols], &input_q.values);
+                    }
+                }
+            }
+            return;
         }
     }
 
@@ -2866,6 +2940,290 @@ fn aarch64_dotprod_enabled() -> bool {
         && std::env::var_os("BITNEEDLE_LM_DISABLE_DOTPROD").is_none()
 }
 
+#[cfg(target_arch = "x86_64")]
+fn x86_64_avx2_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::arch::is_x86_feature_detected!("avx2")
+            && std::env::var_os("BITNEEDLE_LM_DISABLE_AVX2").is_none()
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn add_avx2_i32x8_lanes(lanes: core::arch::x86_64::__m256i, acc: &mut i64) {
+    use core::arch::x86_64::_mm256_storeu_si256;
+
+    let mut tmp = [0_i32; 8];
+    _mm256_storeu_si256(tmp.as_mut_ptr().cast(), lanes);
+    for value in tmp {
+        *acc += value as i64;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_i8_i16_avx2(weights: &[i8], input: &[i16]) -> i64 {
+    use core::arch::x86_64::{
+        _mm256_add_epi32, _mm256_cvtepi8_epi16, _mm256_loadu_si256, _mm256_madd_epi16,
+        _mm256_setzero_si256, _mm_loadu_si128,
+    };
+
+    const VECTORS_PER_FLUSH: usize = 128;
+
+    let len = weights.len().min(input.len());
+    let mut index = 0_usize;
+    let mut vectors = 0_usize;
+    let mut lanes = _mm256_setzero_si256();
+    let mut acc = 0_i64;
+    while index + 16 <= len {
+        let w8 = _mm_loadu_si128(weights.as_ptr().add(index).cast());
+        let w16 = _mm256_cvtepi8_epi16(w8);
+        let x16 = _mm256_loadu_si256(input.as_ptr().add(index).cast());
+        lanes = _mm256_add_epi32(lanes, _mm256_madd_epi16(w16, x16));
+        vectors += 1;
+        index += 16;
+        if vectors == VECTORS_PER_FLUSH {
+            add_avx2_i32x8_lanes(lanes, &mut acc);
+            lanes = _mm256_setzero_si256();
+            vectors = 0;
+        }
+    }
+    add_avx2_i32x8_lanes(lanes, &mut acc);
+    while index < len {
+        acc += (*weights.get_unchecked(index) as i64) * (*input.get_unchecked(index) as i64);
+        index += 1;
+    }
+    acc
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_i8_i16_8_rows_avx2(
+    weights: &[i8],
+    first_row: usize,
+    cols: usize,
+    input: &[i16],
+) -> [i64; 8] {
+    use core::arch::x86_64::{
+        _mm256_add_epi32, _mm256_cvtepi8_epi16, _mm256_loadu_si256, _mm256_madd_epi16,
+        _mm256_setzero_si256, _mm_loadu_si128,
+    };
+
+    const VECTORS_PER_FLUSH: usize = 128;
+
+    debug_assert_eq!(input.len(), cols);
+    debug_assert!((first_row + 8) * cols <= weights.len());
+
+    let row0 = weights.as_ptr().add(first_row * cols);
+    let row1 = row0.add(cols);
+    let row2 = row1.add(cols);
+    let row3 = row2.add(cols);
+    let row4 = row3.add(cols);
+    let row5 = row4.add(cols);
+    let row6 = row5.add(cols);
+    let row7 = row6.add(cols);
+
+    let mut lane0 = _mm256_setzero_si256();
+    let mut lane1 = _mm256_setzero_si256();
+    let mut lane2 = _mm256_setzero_si256();
+    let mut lane3 = _mm256_setzero_si256();
+    let mut lane4 = _mm256_setzero_si256();
+    let mut lane5 = _mm256_setzero_si256();
+    let mut lane6 = _mm256_setzero_si256();
+    let mut lane7 = _mm256_setzero_si256();
+    let mut accumulators = [0_i64; 8];
+    let mut index = 0_usize;
+    let mut vectors = 0_usize;
+
+    while index + 16 <= cols {
+        let x16 = _mm256_loadu_si256(input.as_ptr().add(index).cast());
+        macro_rules! acc_row {
+            ($row:expr, $lane:ident) => {{
+                let w16 = _mm256_cvtepi8_epi16(_mm_loadu_si128($row.add(index).cast()));
+                $lane = _mm256_add_epi32($lane, _mm256_madd_epi16(w16, x16));
+            }};
+        }
+        acc_row!(row0, lane0);
+        acc_row!(row1, lane1);
+        acc_row!(row2, lane2);
+        acc_row!(row3, lane3);
+        acc_row!(row4, lane4);
+        acc_row!(row5, lane5);
+        acc_row!(row6, lane6);
+        acc_row!(row7, lane7);
+        vectors += 1;
+        index += 16;
+        if vectors == VECTORS_PER_FLUSH {
+            add_avx2_i32x8_lanes(lane0, &mut accumulators[0]);
+            add_avx2_i32x8_lanes(lane1, &mut accumulators[1]);
+            add_avx2_i32x8_lanes(lane2, &mut accumulators[2]);
+            add_avx2_i32x8_lanes(lane3, &mut accumulators[3]);
+            add_avx2_i32x8_lanes(lane4, &mut accumulators[4]);
+            add_avx2_i32x8_lanes(lane5, &mut accumulators[5]);
+            add_avx2_i32x8_lanes(lane6, &mut accumulators[6]);
+            add_avx2_i32x8_lanes(lane7, &mut accumulators[7]);
+            lane0 = _mm256_setzero_si256();
+            lane1 = _mm256_setzero_si256();
+            lane2 = _mm256_setzero_si256();
+            lane3 = _mm256_setzero_si256();
+            lane4 = _mm256_setzero_si256();
+            lane5 = _mm256_setzero_si256();
+            lane6 = _mm256_setzero_si256();
+            lane7 = _mm256_setzero_si256();
+            vectors = 0;
+        }
+    }
+
+    add_avx2_i32x8_lanes(lane0, &mut accumulators[0]);
+    add_avx2_i32x8_lanes(lane1, &mut accumulators[1]);
+    add_avx2_i32x8_lanes(lane2, &mut accumulators[2]);
+    add_avx2_i32x8_lanes(lane3, &mut accumulators[3]);
+    add_avx2_i32x8_lanes(lane4, &mut accumulators[4]);
+    add_avx2_i32x8_lanes(lane5, &mut accumulators[5]);
+    add_avx2_i32x8_lanes(lane6, &mut accumulators[6]);
+    add_avx2_i32x8_lanes(lane7, &mut accumulators[7]);
+
+    while index < cols {
+        let value = *input.get_unchecked(index) as i64;
+        accumulators[0] += (*row0.add(index) as i64) * value;
+        accumulators[1] += (*row1.add(index) as i64) * value;
+        accumulators[2] += (*row2.add(index) as i64) * value;
+        accumulators[3] += (*row3.add(index) as i64) * value;
+        accumulators[4] += (*row4.add(index) as i64) * value;
+        accumulators[5] += (*row5.add(index) as i64) * value;
+        accumulators[6] += (*row6.add(index) as i64) * value;
+        accumulators[7] += (*row7.add(index) as i64) * value;
+        index += 1;
+    }
+    accumulators
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn quantized_linear_part_avx2(
+    input_q: &[i16],
+    input_scale: f32,
+    weight: &QuantizedLinear,
+    bias: &[f32],
+    row_offset: usize,
+    out: &mut [f32],
+) {
+    let mut row = 0_usize;
+    while row + 8 <= out.len() {
+        let source_row = row_offset + row;
+        let accumulators = dot_i8_i16_8_rows_avx2(&weight.weights, source_row, weight.cols, input_q);
+        for lane in 0..8 {
+            let output_row = source_row + lane;
+            out[row + lane] = bias[output_row]
+                + (accumulators[lane] as f32) * input_scale * weight.scales[output_row];
+        }
+        row += 8;
+    }
+    while row < out.len() {
+        let source_row = row_offset + row;
+        let acc = dot_i8_i16_avx2(weight.row(source_row), input_q);
+        out[row] = bias[source_row] + (acc as f32) * input_scale * weight.scales[source_row];
+        row += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2")]
+unsafe fn quantized_linear_part_pair_avx2(
+    primary_input: &[i16],
+    primary_scale: f32,
+    derived_input: &[i16],
+    derived_scale: f32,
+    weight: &QuantizedLinear,
+    bias: &[f32],
+    row_offset: usize,
+    primary_out: &mut [f32],
+    derived_out: &mut [f32],
+) {
+    use core::arch::x86_64::{
+        _mm256_add_epi32, _mm256_cvtepi8_epi16, _mm256_loadu_si256, _mm256_madd_epi16,
+        _mm256_setzero_si256, _mm_loadu_si128,
+    };
+
+    const VECTORS_PER_FLUSH: usize = 128;
+
+    let cols = weight.cols;
+    let mut row = 0_usize;
+    while row + 4 <= primary_out.len() {
+        let source_row = row_offset + row;
+        let row0 = weight.weights.as_ptr().add(source_row * cols);
+        let row1 = row0.add(cols);
+        let row2 = row1.add(cols);
+        let row3 = row2.add(cols);
+
+        let mut p = [_mm256_setzero_si256(); 4];
+        let mut d = [_mm256_setzero_si256(); 4];
+        let mut p_acc = [0_i64; 4];
+        let mut d_acc = [0_i64; 4];
+        let mut index = 0_usize;
+        let mut vectors = 0_usize;
+
+        while index + 16 <= cols {
+            let px = _mm256_loadu_si256(primary_input.as_ptr().add(index).cast());
+            let dx = _mm256_loadu_si256(derived_input.as_ptr().add(index).cast());
+            let rows = [row0, row1, row2, row3];
+            for lane in 0..4 {
+                let w16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(rows[lane].add(index).cast()));
+                p[lane] = _mm256_add_epi32(p[lane], _mm256_madd_epi16(w16, px));
+                d[lane] = _mm256_add_epi32(d[lane], _mm256_madd_epi16(w16, dx));
+            }
+            vectors += 1;
+            index += 16;
+            if vectors == VECTORS_PER_FLUSH {
+                for lane in 0..4 {
+                    add_avx2_i32x8_lanes(p[lane], &mut p_acc[lane]);
+                    add_avx2_i32x8_lanes(d[lane], &mut d_acc[lane]);
+                    p[lane] = _mm256_setzero_si256();
+                    d[lane] = _mm256_setzero_si256();
+                }
+                vectors = 0;
+            }
+        }
+        for lane in 0..4 {
+            add_avx2_i32x8_lanes(p[lane], &mut p_acc[lane]);
+            add_avx2_i32x8_lanes(d[lane], &mut d_acc[lane]);
+        }
+        let rows = [row0, row1, row2, row3];
+        while index < cols {
+            let pv = *primary_input.get_unchecked(index) as i64;
+            let dv = *derived_input.get_unchecked(index) as i64;
+            for lane in 0..4 {
+                let w = *rows[lane].add(index) as i64;
+                p_acc[lane] += w * pv;
+                d_acc[lane] += w * dv;
+            }
+            index += 1;
+        }
+        for lane in 0..4 {
+            let output_row = source_row + lane;
+            let row_scale = weight.scales[output_row];
+            primary_out[row + lane] =
+                bias[output_row] + (p_acc[lane] as f32) * primary_scale * row_scale;
+            derived_out[row + lane] =
+                bias[output_row] + (d_acc[lane] as f32) * derived_scale * row_scale;
+        }
+        row += 4;
+    }
+    while row < primary_out.len() {
+        let source_row = row_offset + row;
+        let weights = weight.row(source_row);
+        let p_acc = dot_i8_i16_avx2(weights, primary_input);
+        let d_acc = dot_i8_i16_avx2(weights, derived_input);
+        let row_scale = weight.scales[source_row];
+        primary_out[row] = bias[source_row] + (p_acc as f32) * primary_scale * row_scale;
+        derived_out[row] = bias[source_row] + (d_acc as f32) * derived_scale * row_scale;
+        row += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2893,6 +3251,45 @@ mod tests {
     /// A linear layer with a residual plane must equal one product with the
     /// wide integer weights `16 * q8 + residual`, for full eight-row tiles,
     /// row tails, column tails and extreme values alike.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn eight_row_x86_64_avx2_dot_matches_scalar_for_extreme_and_tail_lengths() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut seed = 0x4f1b_bcd3_92a7_11e9_u64;
+        for cols in [1_usize, 7, 15, 16, 17, 31, 64, 200, 800, 2065] {
+            let mut weights = Vec::with_capacity(8 * cols);
+            let mut input = Vec::with_capacity(cols);
+            for col in 0..cols {
+                let x = match col % 19 {
+                    0 => i16::MIN,
+                    1 => i16::MAX,
+                    _ => (test_values(&mut seed) >> 48) as i16,
+                };
+                input.push(x);
+            }
+            for row in 0..8 {
+                for col in 0..cols {
+                    let w = match (row * 13 + col) % 23 {
+                        0 => i8::MIN,
+                        1 => i8::MAX,
+                        _ => (test_values(&mut seed) >> 56) as i8,
+                    };
+                    weights.push(w);
+                }
+            }
+            let avx2 = unsafe { dot_i8_i16_8_rows_avx2(&weights, 0, cols, &input) };
+            for row in 0..8 {
+                let slice = &weights[row * cols..(row + 1) * cols];
+                let expected = dot_i8_i16_scalar(slice, &input);
+                assert_eq!(avx2[row], expected, "8-row AVX2 mismatch cols={cols} row={row}");
+                let single = unsafe { dot_i8_i16_avx2(slice, &input) };
+                assert_eq!(single, expected, "1-row AVX2 mismatch cols={cols} row={row}");
+            }
+        }
+    }
+
     #[test]
     fn residual_plane_equals_one_product_with_the_wide_integer_weights() -> Result<()> {
         let mut seed = 0x9e37_79b9_7f4a_7c15_u64;

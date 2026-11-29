@@ -27,10 +27,10 @@ invariants:
   flush subnormal intermediates differently from standard threads.
 - **Exact integer dot products and E3 arithmetic rescaling.** All quantized LM
   dot products accumulate in exact `i64` across scalar, NEON, AArch64 `sdot`,
-  and WASM `simd128`. `ArithmeticEncoder` and `ArithmeticDecoder` use exact E3
-  follow-bit rescaling so consecutive midpoint straddles keep `max_bit <= 25`
-  and match arbitrary-precision arithmetic coding bit-for-bit for both
-  `StreamEnding::Full` (`acv=2`) and `StreamEnding::Shortest` (`acv=5`).
+  x86-64 `avx2`, and WASM `simd128`. `ArithmeticEncoder` and `ArithmeticDecoder`
+  use exact E3 follow-bit rescaling so consecutive midpoint straddles keep
+  `max_bit <= 25` and match arbitrary-precision arithmetic coding bit-for-bit
+  for both `StreamEnding::Full` (`acv=2`) and `StreamEnding::Shortest` (`acv=5`).
 - **Full `ELMX0001` base verification.** `QuantizedLmWeights::from_bytes_with_extension`
   verifies both the CRC-32 and the SHA-256 of the base `lm_weights_q8.bin`
   before applying an extension; the browser WebGPU ECDC decoder verifies `lmh`
@@ -68,10 +68,25 @@ Every pair of independently encoded `.ecdc` files matched byte-for-byte
 | `encodec_48khz_24kbps_1333ms` | 2 | 9,923 | `62b7203c5181c4c2a643784c332291f34bd8535996a4cd96d835fe54ad34d7a0` | `4f417a62f337d26384e0d3033e2dbd4db061234c6bcd9d5cbbf20005e27f1ed3` | 2.80 s / 1.87 s | 4.51 s / 4.21 s |
 | `encodec_48khz_24kbps_1333ms` | 5 | 9,322 | `47f3603dde1c639fe3db9d96b139786fbad1f531e052ff5eb38da0abd901572a` | `4f417a62f337d26384e0d3033e2dbd4db061234c6bcd9d5cbbf20005e27f1ed3` | 2.20 s / 2.06 s | 5.04 s / 4.72 s |
 
-Timings were collected on active hosts without CPU pinning and include process
-startup and bundle loading. Linux x86-64 scales slower at 12–24 kbps because
-`quantized_lm.rs` currently uses scalar `dot_i8_i16` on `x86_64` while AArch64
-uses `sdot`.
+Timings above were collected on active hosts without CPU pinning (single-chunk
+CLI encode and scalar x86-64 LM baseline) and include process startup and bundle
+loading.
+
+### Post-optimisation & RDO cross-arch verification (AVX2 + chunk-parallel LM)
+
+After adding runtime-detected x86-64 AVX2 q8 LM kernels (`src/quantized_lm.rs`),
+chunk-parallel `Arc<QuantizedLmWeights>` execution (`src/ecdc.rs`, `src/rdo.rs`),
+batched CLI encoding, and encoder-side RDO beam search (`--rdo-lambda`,
+`--rvq-beam`), re-verified on 2026-11-29 between Apple Silicon macOS ARM64 and
+Linode Arch Linux x86-64 (`westside_4s_48khz_stereo.wav`, `acv=5`):
+
+| Profile & mode | Bytes | ECDC SHA-256 (macOS == Linux) | Decoded WAV SHA-256 (macOS == Linux) | macOS enc / dec | Linux x86-64 enc / dec |
+|---|---:|---|---|---:|---:|
+| `12kbps` greedy | 4,299 | `c8e56130dafaad0cc04e30d6ccbbd56f756f75f32c878e5e81fa364485872839` | `7a195ca6b27096e7b3332def7f8f6b68695f36a6c7211680238188bf7911f7d1` | 0.81 s / 0.69 s | 1.89 s / 1.66 s |
+| `24kbps` greedy | 9,322 | `47f3603dde1c639fe3db9d96b139786fbad1f531e052ff5eb38da0abd901572a` | `4f417a62f337d26384e0d3033e2dbd4db061234c6bcd9d5cbbf20005e27f1ed3` | 0.87 s / 0.79 s | 2.16 s / 1.83 s |
+| `12kbps` `--rvq-beam 4 --rdo-lambda 1.0` | 3,830 | `08a34c14473d60c1988975947e1ae890e1bee37b126795942c44576803adedbc` | `47173f4befce05d4e2981466d1366aa538cc40a109b7d68938c70c2554d76272` | 0.91 s / 0.69 s | 2.38 s / 1.68 s |
+| `12kbps` `--rvq-beam 8 --rdo-lambda 1.0` | 3,814 | `de6624064c0a1173f997bbff099b8b1c91d3eca8b8327f3e945c36b66d4e5d2d` | `ef60e496e8ca4f8b5b87bbc664f8321b904a7e9a645836cac192e2ee62107740` | 1.19 s / 0.69 s | 3.00 s / 1.65 s |
+| `24kbps` `--rvq-beam 4 --rdo-lambda 0.5` | 8,664 | `ca5dd0747db1f347d12fc9bb2d6ded86b7b2d6bfd7147ec7c892106030d6a1e7` | `486dc1dcc9f3163d73853a0734cf333aefc50537dfe8211ed2af472f663e4789` | 1.33 s / 0.76 s | 3.22 s / 1.80 s |
 
 ## Automated verification and CI
 

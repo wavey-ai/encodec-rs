@@ -43,16 +43,39 @@ function decodeLmChunk(
   metadata,
   chunk,
   bitstreamVersion,
+  session = null,
 ) {
+  const payload = normalizeBytes(chunk.payload, "ECDC chunk payload");
+  const codes = new Uint16Array(metadata.num_codebooks * metadata.frame_length);
+  if (session) {
+    const pulled = session.decodeChunkCodes(payload, chunk.frameLength);
+    const activeCodes = pulled instanceof Uint16Array
+      ? pulled
+      : Uint16Array.from(pulled);
+    for (let codebook = 0; codebook < metadata.num_codebooks; codebook += 1) {
+      const sourceOffset = codebook * chunk.frameLength;
+      const targetOffset = codebook * metadata.frame_length;
+      codes.set(
+        activeCodes.subarray(sourceOffset, sourceOffset + chunk.frameLength),
+        targetOffset,
+      );
+    }
+    return {
+      offset: chunk.offset,
+      samples: chunk.samples,
+      frameLength: chunk.frameLength,
+      scale: session.lastScale(),
+      codes,
+    };
+  }
   const decoder = new module.QuantizedLmChunkDecoder(
     bundleJson,
     weights,
-    normalizeBytes(chunk.payload, "ECDC chunk payload"),
+    payload,
     bitstreamVersion,
     extension ?? undefined,
   );
   try {
-    const codes = new Uint16Array(metadata.num_codebooks * metadata.frame_length);
     if (typeof decoder.pullAll === "function") {
       const pulled = decoder.pullAll(chunk.frameLength);
       const activeCodes = pulled instanceof Uint16Array
@@ -150,7 +173,23 @@ export async function createWebGpuEcdcDecoder({
     fetchImpl,
     gpuContext,
   });
+  const lmSessions = new Map();
   let released = false;
+
+  function getLmSession(bitstreamVersion) {
+    if (typeof module.QuantizedLmSession !== "function") return null;
+    let session = lmSessions.get(bitstreamVersion);
+    if (!session) {
+      session = new module.QuantizedLmSession(
+        bundleJson,
+        weights,
+        bitstreamVersion,
+        bitstreamVersion === 5 ? (extension ?? undefined) : undefined,
+      );
+      lmSessions.set(bitstreamVersion, session);
+    }
+    return session;
+  }
 
   return Object.freeze({
     adapter: neural.adapter,
@@ -202,6 +241,7 @@ export async function createWebGpuEcdcDecoder({
       let firstChunkMs = null;
       const pipelineStarted = performance.now();
 
+      const lmSession = getLmSession(bitstreamVersion);
       for (let index = 0; index < parsed.chunks.length; index += 1) {
         const chunk = parsed.chunks[index];
         const entropyStarted = performance.now();
@@ -213,6 +253,7 @@ export async function createWebGpuEcdcDecoder({
           metadata,
           chunk,
           bitstreamVersion,
+          lmSession,
         );
         const chunkEntropyMs = performance.now() - entropyStarted;
         entropyMs += chunkEntropyMs;
@@ -271,6 +312,10 @@ export async function createWebGpuEcdcDecoder({
     release() {
       if (released) return;
       released = true;
+      for (const session of lmSessions.values()) {
+        session.free();
+      }
+      lmSessions.clear();
       neural.release();
     },
   });

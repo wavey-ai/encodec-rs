@@ -1,6 +1,6 @@
-use crate::arithmetic::{ArithmeticEncoder, CdfScratch};
+use crate::arithmetic::{ArithmeticDecoder, ArithmeticEncoder, CdfScratch};
 use crate::binary::{
-    read_ecdc_header, write_chunk, write_ecdc_header,
+    read_ecdc_header, read_exactly, write_chunk, write_ecdc_header,
 };
 use crate::ecdc_presets::{
     bandwidth_preset_from_kbps, chunk_preset_from_ms, fixed_bundle_name,
@@ -15,8 +15,8 @@ use crate::format::{
     FINE_GRID_LM_BITSTREAM_VERSION, QUANTIZED_LM_BITSTREAM_VERSION,
 };
 use crate::frame_coding::{
-    encode_frame_step, finish_chunk_payload, load_lm_weights, push_conditioned_frame,
-    FrameCodingScratch,
+    decode_frame_step, encode_frame_step, finish_chunk_payload, load_lm_weights,
+    push_conditioned_frame, FrameCodingScratch,
 };
 use crate::metadata::FrameBundleMetadata;
 use crate::quantized_lm::{QuantizedLm, QuantizedLmState, EXTENSION_MAGIC};
@@ -1096,6 +1096,223 @@ impl QuantizedLmChunkDecoder {
     }
 }
 
+/// Reusable quantized LM session that parses weights (and optional `acv=5`
+/// extension) once and reuses all internal scratch allocations across chunks.
+///
+/// Using one session per track eliminates copying and re-parsing 10–12 MB of
+/// static LM weights across the JS/WASM boundary on every chunk.
+#[wasm_bindgen]
+pub struct QuantizedLmSession {
+    meta: FrameBundleMetadata,
+    lm: QuantizedLm,
+    state: QuantizedLmState,
+    lm_window_frame_length: usize,
+    input_symbols: Vec<usize>,
+    symbols: Vec<usize>,
+    probability_scratch: ProbabilityScratch,
+    cdf_scratch: CdfScratch,
+    frame_scratch: FrameCodingScratch,
+    bitstream_version: u8,
+    parameters: EntropyParameters,
+    last_scale: f32,
+}
+
+#[wasm_bindgen]
+impl QuantizedLmSession {
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        bundle_json: &str,
+        weights: &[u8],
+        bitstream_version: Option<u8>,
+        extension: Option<Vec<u8>>,
+    ) -> Result<QuantizedLmSession, JsValue> {
+        let meta = parse_bundle(bundle_json)?;
+        validate_lm_metadata(&meta).map_err(to_js_error)?;
+        let version = bitstream_version.unwrap_or(QUANTIZED_LM_BITSTREAM_VERSION);
+        let parameters = entropy_parameters(&meta, version).map_err(to_js_error)?;
+        let loaded = load_lm_weights(&meta, weights, extension.as_deref(), version)
+            .map_err(to_js_error)?;
+        let lm_window_frame_length = loaded.frame_length.max(1);
+        let lm = QuantizedLm::new(loaded);
+        let state = lm.initial_state();
+        let codebooks = meta.num_codebooks;
+        Ok(Self {
+            meta,
+            lm,
+            state,
+            lm_window_frame_length,
+            input_symbols: vec![0; codebooks],
+            symbols: vec![0; codebooks],
+            probability_scratch: ProbabilityScratch::default(),
+            cdf_scratch: CdfScratch::default(),
+            frame_scratch: FrameCodingScratch::default(),
+            bitstream_version: version,
+            parameters,
+            last_scale: 1.0,
+        })
+    }
+
+    pub fn bitstream_version(&self) -> u8 {
+        self.bitstream_version
+    }
+
+    #[wasm_bindgen(js_name = lmWindowFrameLength)]
+    pub fn lm_window_frame_length(&self) -> usize {
+        self.lm_window_frame_length
+    }
+
+    #[wasm_bindgen(js_name = lastScale)]
+    pub fn last_scale(&self) -> f32 {
+        self.last_scale
+    }
+
+    /// Entropy-codes one frame `[codebooks, meta.frame_length]` as a framed
+    /// CRC-32 ECDC chunk, resetting LM state without re-parsing weights.
+    #[wasm_bindgen(js_name = encodeChunk)]
+    pub fn encode_chunk(
+        &mut self,
+        scale: f32,
+        codes: &[u16],
+        frame_length: usize,
+    ) -> Result<Vec<u8>, JsValue> {
+        let codebooks = self.meta.num_codebooks;
+        let expected_codes = codebooks
+            .checked_mul(self.meta.frame_length)
+            .ok_or_else(|| to_js_error("ECDC frame code shape overflows usize"))?;
+        if codes.len() != expected_codes {
+            return Err(to_js_error(format!(
+                "ECDC frame code length {} does not match {} codebooks * {} frames",
+                codes.len(),
+                codebooks,
+                self.meta.frame_length
+            )));
+        }
+        validate_encoded_frame_length(&self.meta, frame_length).map_err(to_js_error)?;
+        if frame_length > self.lm_window_frame_length {
+            return Err(to_js_error(format!(
+                "chunk exceeds LM positional capacity {}",
+                self.lm_window_frame_length
+            )));
+        }
+
+        self.lm.reset_state(&mut self.state);
+        self.input_symbols.fill(0);
+        let mut payload = Vec::new();
+        if self.meta.normalize {
+            payload.extend_from_slice(&scale.to_be_bytes());
+        }
+        let mut encoder =
+            ArithmeticEncoder::new(ARITHMETIC_TOTAL_RANGE_BITS).map_err(to_js_error)?;
+        let probability = ProbabilityParameters {
+            tau: 1.0,
+            logit_step: self.parameters.logit_step,
+            fp_scale: self.parameters.fp_scale,
+        };
+        let cardinality = self.meta.lm_cardinality();
+        for step in 0..frame_length {
+            for codebook in 0..codebooks {
+                let symbol = codes[codebook * self.meta.frame_length + step] as usize;
+                if symbol >= cardinality {
+                    return Err(to_js_error(format!(
+                        "symbol {symbol} exceeds cardinality {cardinality}"
+                    )));
+                }
+                self.symbols[codebook] = symbol;
+            }
+            encode_frame_step(
+                &mut self.lm,
+                &mut self.state,
+                &self.input_symbols,
+                &self.symbols,
+                cardinality,
+                probability,
+                self.parameters.min_range,
+                &mut encoder,
+                &mut self.frame_scratch,
+                &mut self.probability_scratch,
+                &mut self.cdf_scratch,
+            )
+            .map_err(to_js_error)?;
+            for (dst, symbol) in self
+                .input_symbols
+                .iter_mut()
+                .zip(self.symbols.iter().copied())
+            {
+                *dst = symbol + 1;
+            }
+        }
+        finish_chunk_payload(&mut encoder, self.parameters.ending, &mut payload);
+        lm_ecdc_chunk(&payload)
+    }
+
+    /// Entropy-decodes one chunk payload into `[codebooks, frame_length]` codes
+    /// (returned directly as a `Uint16Array`). Call [`lastScale`] afterward for
+    /// the chunk's scale.
+    #[wasm_bindgen(js_name = decodeChunkCodes)]
+    pub fn decode_chunk_codes(
+        &mut self,
+        payload: &[u8],
+        frame_length: usize,
+    ) -> Result<Vec<u16>, JsValue> {
+        if frame_length > self.lm_window_frame_length {
+            return Err(to_js_error(format!(
+                "requested {frame_length} LM steps exceeding capacity {}",
+                self.lm_window_frame_length
+            )));
+        }
+        self.lm.reset_state(&mut self.state);
+        self.input_symbols.fill(0);
+        let mut cursor = Cursor::new(payload);
+        let scale = if self.meta.normalize {
+            let bytes = read_exactly(&mut cursor, 4).map_err(to_js_error)?;
+            f32::from_be_bytes(bytes.try_into().expect("slice length"))
+        } else {
+            1.0
+        };
+        let remaining = payload.len().saturating_sub(cursor.position() as usize);
+        let encoded = read_exactly(&mut cursor, remaining).map_err(to_js_error)?;
+        let mut decoder = ArithmeticDecoder::new_with_ending(
+            encoded,
+            ARITHMETIC_TOTAL_RANGE_BITS,
+            self.parameters.ending,
+        )
+        .map_err(to_js_error)?;
+
+        let codebooks = self.meta.num_codebooks;
+        let cardinality = self.meta.lm_cardinality();
+        let probability = ProbabilityParameters {
+            tau: 1.0,
+            logit_step: self.parameters.logit_step,
+            fp_scale: self.parameters.fp_scale,
+        };
+        let mut out = vec![0_u16; codebooks * frame_length];
+        for step in 0..frame_length {
+            decode_frame_step(
+                &mut self.lm,
+                &mut self.state,
+                &self.input_symbols,
+                cardinality,
+                probability,
+                self.parameters.min_range,
+                &mut decoder,
+                &mut self.frame_scratch,
+                &mut self.probability_scratch,
+                &mut self.cdf_scratch,
+                &mut self.symbols,
+            )
+            .map_err(to_js_error)?;
+            for (codebook, symbol) in self.symbols.iter().copied().enumerate() {
+                out[codebook * frame_length + step] = u16::try_from(symbol).map_err(|_| {
+                    to_js_error(format!("LM symbol {symbol} does not fit u16"))
+                })?;
+                self.input_symbols[codebook] = symbol + 1;
+            }
+        }
+        self.last_scale = scale;
+        Ok(out)
+    }
+}
+
 fn parse_bundle(bundle_json: &str) -> Result<FrameBundleMetadata, JsValue> {
     let metadata: FrameBundleMetadata =
         serde_json::from_str(bundle_json).map_err(to_js_error)?;
@@ -1771,6 +1988,103 @@ mod tests {
         if let Some(fine_payload) = payloads.get(1) {
             assert_ne!(&payloads[0], fine_payload);
         }
+    }
 
+    #[test]
+    fn reusable_lm_session_matches_per_chunk_encode_and_decode() {
+        let Some(bundle_dir) = [
+            "onnx-bundles/encodec_48khz_12kbps_1333ms",
+            "dist/wasm-fixed-bundles/bundles/encodec_48khz_12kbps_1333ms",
+        ]
+        .into_iter()
+        .map(Path::new)
+        .find(|dir| dir.join("bundle.json").exists() && dir.join("lm_weights_q8.bin").exists())
+        else {
+            eprintln!("skipping QuantizedLmSession test; fixed q8 bundle is unavailable");
+            return;
+        };
+
+        let bundle_json = fs::read_to_string(bundle_dir.join("bundle.json")).unwrap();
+        let metadata: FrameBundleMetadata = serde_json::from_str(&bundle_json).unwrap();
+        let weights = fs::read(bundle_dir.join("lm_weights_q8.bin")).unwrap();
+        let extension = metadata
+            .lm_extension_weight_model
+            .as_deref()
+            .map(|name| fs::read(bundle_dir.join(name)).unwrap());
+        let steps = metadata.frame_length;
+        let scales = [f32::from_bits(0x3f12_3456), f32::from_bits(0x3ea8_7654)];
+        let chunk_codes: Vec<Vec<u16>> = (0..scales.len())
+            .map(|chunk_idx| {
+                let mut codes = vec![0_u16; metadata.num_codebooks * metadata.frame_length];
+                for codebook in 0..metadata.num_codebooks {
+                    for time in 0..steps {
+                        codes[codebook * metadata.frame_length + time] = ((chunk_idx * 409
+                            + time * 257
+                            + codebook * 73
+                            + 19)
+                            % metadata.lm_cardinality())
+                            as u16;
+                    }
+                }
+                codes
+            })
+            .collect();
+
+        for version in [
+            QUANTIZED_LM_BITSTREAM_VERSION,
+            crate::format::FINE_GRID_LM_BITSTREAM_VERSION,
+        ] {
+            let fine = version == crate::format::FINE_GRID_LM_BITSTREAM_VERSION;
+            if fine && extension.is_none() {
+                continue;
+            }
+            let version_extension = if fine { extension.clone() } else { None };
+            let mut session = QuantizedLmSession::new(
+                &bundle_json,
+                &weights,
+                Some(version),
+                version_extension.clone(),
+            )
+            .unwrap();
+            assert_eq!(session.bitstream_version(), version);
+
+            for (scale, codes) in scales.iter().copied().zip(chunk_codes.iter()) {
+                let session_chunk = session.encode_chunk(scale, codes, steps).unwrap();
+                let reference_chunk = lm_ecdc_chunk_from_frame_with_bitstream_version(
+                    &bundle_json,
+                    &weights,
+                    scale,
+                    codes,
+                    steps,
+                    version,
+                    version_extension.clone(),
+                )
+                .unwrap();
+                assert_eq!(session_chunk, reference_chunk, "acv={version}");
+
+                let mut cursor = Cursor::new(session_chunk.as_slice());
+                let raw_payload = crate::binary::read_chunk_payload(&mut cursor, true).unwrap();
+                let decoded = session.decode_chunk_codes(&raw_payload, steps).unwrap();
+                assert_eq!(session.last_scale().to_bits(), scale.to_bits());
+
+                let mut reference_decoder = QuantizedLmChunkDecoder::new(
+                    &bundle_json,
+                    &weights,
+                    &raw_payload,
+                    Some(version),
+                    version_extension.clone(),
+                )
+                .unwrap();
+                let reference_decoded = reference_decoder.pull_all(steps).unwrap();
+                assert_eq!(decoded, reference_decoded, "acv={version}");
+
+                let expected: Vec<u16> = (0..metadata.num_codebooks)
+                    .flat_map(|codebook| {
+                        (0..steps).map(move |time| codes[codebook * metadata.frame_length + time])
+                    })
+                    .collect();
+                assert_eq!(decoded, expected, "acv={version}");
+            }
+        }
     }
 }

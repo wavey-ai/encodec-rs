@@ -99,6 +99,16 @@ enum Commands {
         /// cannot read it.
         #[arg(long, default_value_t = encodec_rs::format::DEFAULT_WRITE_BITSTREAM_VERSION)]
         bitstream_version: u8,
+        /// Rate-distortion Lagrangian weight (`D + lambda * R`) for entropy-aware
+        /// RVQ encoding. `0.0` (default) uses standard distortion-only quantization.
+        /// Produces standard `acv=2`/`acv=5` ECDC streams decodable by every
+        /// existing decoder without changes.
+        #[arg(long, default_value_t = 0.0)]
+        rdo_lambda: f32,
+        /// Beam width across RVQ codebook stages (`1` = greedy, `4..=16` = multi-stage
+        /// beam search). Produces standard ECDC streams decodable unchanged.
+        #[arg(long, default_value_t = 1)]
+        rvq_beam: usize,
     },
 }
 
@@ -149,7 +159,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             input,
             output,
             bitstream_version,
-        } => encode_native(&bundle, &input, &output, bitstream_version)
+            rdo_lambda,
+            rvq_beam,
+        } => encode_native(&bundle, &input, &output, bitstream_version, rdo_lambda, rvq_beam)
             .map_err(|error| error.to_string().into()),
     }
 }
@@ -562,17 +574,27 @@ fn encode_native(
     input: &std::path::Path,
     output: &std::path::Path,
     bitstream_version: u8,
+    rdo_lambda: f32,
+    rvq_beam: usize,
 ) -> anyhow::Result<()> {
     use anyhow::{bail, Context};
+    use encodec_rs::binary::write_chunk;
     use encodec_rs::ecdc::{
         encode_ecdc_header_with_bitstream_version, encode_ecdc_segment_batch_with_options, LmCodec,
     };
     use encodec_rs::ecdc_presets::fixed_context_samples;
-    use encodec_rs::format::segment_starts;
+    use encodec_rs::format::{entropy_parameters, segment_starts};
     use encodec_rs::metadata::FrameBundleMetadata;
     use encodec_rs::native_kernel::NativeFrameCodec;
     use encodec_rs::portable_lm::PortableLmCodec;
+    use encodec_rs::rdo::{encode_rdo_lm_chunks_parallel, RdoConfig};
     use ndarray::Array3;
+
+    let rdo_config = RdoConfig {
+        lambda: rdo_lambda,
+        beam_width: rvq_beam,
+    }
+    .validate()?;
 
     let bundle_path = bundle_dir.join("bundle.json");
     let bundle: FrameBundleMetadata = serde_json::from_slice(
@@ -615,36 +637,85 @@ fn encode_native(
 
     let mut packets: Vec<u8> = Vec::new();
     let mut window = vec![0.0f32; channels * bundle.segment_samples];
-    let mut chunk_count = 0usize;
-    for start in segment_starts(frames, bundle.segment_stride) {
-        for value in window.iter_mut() {
-            *value = 0.0;
-        }
-        for channel in 0..channels {
-            for sample in 0..bundle.segment_samples {
-                let absolute = start as isize - context as isize + sample as isize;
-                if absolute >= 0 && (absolute as usize) < frames {
-                    window[channel * bundle.segment_samples + sample] =
-                        planar[channel * frames + absolute as usize];
+    let starts = segment_starts(frames, bundle.segment_stride);
+    let chunk_count = starts.len();
+    if rdo_config.is_active() {
+        let mut chunk_latents: Vec<(Vec<f32>, f32)> = Vec::with_capacity(chunk_count);
+        for start in starts {
+            window.fill(0.0);
+            for channel in 0..channels {
+                for sample in 0..bundle.segment_samples {
+                    let absolute = start as isize - context as isize + sample as isize;
+                    if absolute >= 0 && (absolute as usize) < frames {
+                        window[channel * bundle.segment_samples + sample] =
+                            planar[channel * frames + absolute as usize];
+                    }
                 }
             }
+            let encoder = codec
+                .encoder_mut()
+                .context("native codec has no encoder loaded")?;
+            chunk_latents.push(encoder.encode_latents(&window)?);
         }
-        let batch = Array3::from_shape_vec(
-            (1, channels, bundle.segment_samples),
-            window.clone(),
-        )
-        .context("failed to shape the encoder window")?;
-        encode_ecdc_segment_batch_with_options(
-            &mut codec,
-            &mut lm_codec,
-            &batch,
-            &[bundle.frame_length],
-            |bytes| {
-                packets.extend_from_slice(bytes);
-                Ok(())
-            },
+        lm_codec.prepare_bitstream_version(lm_codec.bitstream_version())?;
+        let weights_arc = lm_codec
+            .prepared_weights_arc()
+            .context("portable LM did not expose shared weights")?;
+        let params = entropy_parameters(&bundle, lm_codec.bitstream_version())?;
+        let encoder = codec
+            .encoder()
+            .context("native codec has no encoder loaded")?;
+        let (_, _, rvq_dim) = encoder.rvq_geometry();
+        let jobs: Vec<(&[f32], f32, usize)> = chunk_latents
+            .iter()
+            .map(|(latents, scale)| (latents.as_slice(), *scale, bundle.frame_length))
+            .collect();
+        let payloads = encode_rdo_lm_chunks_parallel(
+            &weights_arc,
+            &bundle,
+            &jobs,
+            encoder.rvq_embeddings(),
+            encoder.rvq_norms(),
+            rvq_dim,
+            params,
+            rdo_config,
         )?;
-        chunk_count += 1;
+        for payload in payloads {
+            write_chunk(&mut packets, &payload, true)?;
+        }
+    } else {
+        const ENCODE_BATCH_SIZE: usize = 8;
+        let window_len = channels * bundle.segment_samples;
+        for chunk_starts in starts.chunks(ENCODE_BATCH_SIZE) {
+            let batch_len = chunk_starts.len();
+            let mut batch_data = vec![0.0f32; batch_len * window_len];
+            for (batch_idx, &start) in chunk_starts.iter().enumerate() {
+                let dst_base = batch_idx * window_len;
+                for channel in 0..channels {
+                    for sample in 0..bundle.segment_samples {
+                        let absolute = start as isize - context as isize + sample as isize;
+                        if absolute >= 0 && (absolute as usize) < frames {
+                            batch_data[dst_base + channel * bundle.segment_samples + sample] =
+                                planar[channel * frames + absolute as usize];
+                        }
+                    }
+                }
+            }
+            let batch =
+                Array3::from_shape_vec((batch_len, channels, bundle.segment_samples), batch_data)
+                    .context("failed to shape the encoder window batch")?;
+            let frame_lengths = vec![bundle.frame_length; batch_len];
+            encode_ecdc_segment_batch_with_options(
+                &mut codec,
+                &mut lm_codec,
+                &batch,
+                &frame_lengths,
+                |bytes| {
+                    packets.extend_from_slice(bytes);
+                    Ok(())
+                },
+            )?;
+        }
     }
 
     let mut out = header;

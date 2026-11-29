@@ -1368,8 +1368,32 @@ impl NativeEncodecEncoder {
         Ok(())
     }
 
-    /// Encodes one planar `[channel][segment_samples]` model window.
-    pub fn encode(&mut self, audio: &[f32]) -> Result<(Vec<u16>, f32)> {
+    /// Encodes one planar `[channel][segment_samples]` model window up to the
+    /// pre-RVQ latent representation `[frame_length, rvq_dimension]`, returning
+    /// `(latents, scale)`.
+    pub fn encode_latents(&mut self, audio: &[f32]) -> Result<(Vec<f32>, f32)> {
+        let (first_output, scale) = self.run_encoder_trunk(audio)?;
+        let len = self.metadata.frame_length * self.metadata.rvq.dimension;
+        Ok((self.activations[first_output][..len].to_vec(), scale))
+    }
+
+    pub fn rvq_embeddings(&self) -> &[f32] {
+        &self.embeddings
+    }
+
+    pub fn rvq_norms(&self) -> &[f32] {
+        &self.norms
+    }
+
+    pub fn rvq_geometry(&self) -> (usize, usize, usize) {
+        (
+            self.metadata.rvq.codebooks,
+            self.metadata.rvq.entries,
+            self.metadata.rvq.dimension,
+        )
+    }
+
+    fn run_encoder_trunk(&mut self, audio: &[f32]) -> Result<(usize, f32)> {
         let channels = self.metadata.channels;
         let segment_samples = self.metadata.segment_samples;
         if audio.len() != channels * segment_samples {
@@ -1473,7 +1497,13 @@ impl NativeEncodecEncoder {
             let output = self.activations[first_output].as_mut_ptr();
             self.run_layer(17, input, output, true)?;
         }
+        Ok((first_output, scale))
+    }
 
+    /// Encodes one planar `[channel][segment_samples]` model window.
+    pub fn encode(&mut self, audio: &[f32]) -> Result<(Vec<u16>, f32)> {
+        let (first_output, scale) = self.run_encoder_trunk(audio)?;
+        let frame_length = self.metadata.frame_length;
         let dimension = self.metadata.rvq.dimension;
         let entries = self.metadata.rvq.entries;
         let codebooks = self.metadata.rvq.codebooks;
@@ -1558,6 +1588,10 @@ impl NativeFrameCodec {
 
     pub fn encoder(&self) -> Option<&NativeEncodecEncoder> {
         self.encoder.as_ref()
+    }
+
+    pub fn encoder_mut(&mut self) -> Option<&mut NativeEncodecEncoder> {
+        self.encoder.as_mut()
     }
 }
 
