@@ -1,0 +1,970 @@
+{
+  "status": "closed_no_go",
+  "date": "2026-12-23",
+  "fixture": "WESTSIDE_V2_MIX 4 CONFIRMATION_140323.wav",
+  "sample_rate": 48000,
+  "duration_s": 192.936,
+  "reference_lufs": -13.814,
+  "payloads": {
+    "12kbps": {
+      "ecdc_bytes": 257399,
+      "kbps": 10.673
+    },
+    "6kbps": {
+      "ecdc_bytes": 125002,
+      "kbps": 5.183
+    }
+  },
+  "rates": {
+    "12kbps": {
+      "encodec_baseline": {
+        "obj": {
+          "snr_db": 8.004,
+          "sisdr_db": 7.361,
+          "seg_snr_mean_db": 7.988,
+          "lsd_db": 13.76,
+          "spectral_convergence": 0.24402,
+          "lufs": -14.174,
+          "lufs_delta": -0.359,
+          "peak_dbfs": -0.673,
+          "side_to_mid_delta_db": -3.584,
+          "best_lag_samples": 0,
+          "max_abs_error": 0.88494,
+          "bands": [
+            {
+              "band": "0-4 kHz",
+              "snr_db": 9.106,
+              "lsd_db": 7.232,
+              "energy_delta_db": -0.188
+            },
+            {
+              "band": "4-8 kHz",
+              "snr_db": -2.264,
+              "lsd_db": 8.594,
+              "energy_delta_db": -1.241
+            },
+            {
+              "band": "8-12 kHz",
+              "snr_db": -2.378,
+              "lsd_db": 8.619,
+              "energy_delta_db": -1.275
+            },
+            {
+              "band": "12-16 kHz",
+              "snr_db": -2.302,
+              "lsd_db": 8.944,
+              "energy_delta_db": -1.518
+            },
+            {
+              "band": "16-20 kHz",
+              "snr_db": -1.956,
+              "lsd_db": 21.633,
+              "energy_delta_db": -2.386
+            },
+            {
+              "band": "20-24 kHz",
+              "snr_db": -3.989,
+              "lsd_db": 19.669,
+              "energy_delta_db": 1.775
+            }
+          ]
+        },
+        "perc": {
+          "mr_stft_sc": 0.23587,
+          "mr_stft_log_l1": 1.1506,
+          "log_mel_l1_db": 3.058,
+          "a_weighted_lsd_db": 11.527,
+          "bark_rms_all_db": 2.298,
+          "bark_rms_low_db": 2.016,
+          "bark_rms_hf_db": 3.48,
+          "onset_attack_corr": 0.9744,
+          "env_10ms_rms_db": 1.044,
+          "regions": {
+            "0-4 kHz (core)": {
+              "ref_iacc": 0.8551,
+              "cand_iacc": 0.9303,
+              "iacc_delta": 0.0752,
+              "side_mid_delta_db": -3.351,
+              "ref_flatness": 0.1332,
+              "cand_flatness": 0.1031,
+              "flatness_ratio": 0.774,
+              "flux_ratio": 1.03
+            },
+            "4-8 kHz (pres)": {
+              "ref_iacc": 0.5579,
+              "cand_iacc": 0.997,
+              "iacc_delta": 0.4391,
+              "side_mid_delta_db": -22.651,
+              "ref_flatness": 0.4219,
+              "cand_flatness": 0.3388,
+              "flatness_ratio": 0.803,
+              "flux_ratio": 1.144
+            },
+            "8-16 kHz (air)": {
+              "ref_iacc": 0.8051,
+              "cand_iacc": 0.9945,
+              "iacc_delta": 0.1895,
+              "side_mid_delta_db": -15.763,
+              "ref_flatness": 0.4272,
+              "cand_flatness": 0.3428,
+              "flatness_ratio": 0.802,
+              "flux_ratio": 1.105
+            },
+            "16-22 kHz (top)": {
+              "ref_iacc": 0.8424,
+              "cand_iacc": 0.9862,
+              "iacc_delta": 0.1438,
+              "side_mid_delta_db": -10.763,
+              "ref_flatness": 0.1135,
+              "cand_flatness": 0.0223,
+              "flatness_ratio": 0.197,
+              "flux_ratio": 1.172
+            }
+          }
+        }
+      },
+      "v1_gan_best": {
+        "params": 3042232,
+        "fp16_mb": 6.09,
+        "inference_seconds": 26.02,
+        "rtfx": 7.41,
+        "obj": {
+          "snr_db": 7.534,
+          "sisdr_db": 6.861,
+          "seg_snr_mean_db": 7.517,
+          "lsd_db": 11.411,
+          "spectral_convergence": 0.25724,
+          "lufs": -13.948,
+          "lufs_delta": -0.133,
+          "peak_dbfs": -0.292,
+          "side_to_mid_delta_db": -1.846,
+          "best_lag_samples": 0,
+          "max_abs_error": 0.93089,
+          "bands": [
+            {
+              "band": "0-4 kHz",
+              "snr_db": 8.62,
+              "lsd_db": 7.518,
+              "energy_delta_db": -0.121
+            },
+            {
+              "band": "4-8 kHz",
+              "snr_db": -2.698,
+              "lsd_db": 8.635,
+              "energy_delta_db": -0.303
+            },
+            {
+              "band": "8-12 kHz",
+              "snr_db": -2.759,
+              "lsd_db": 8.669,
+              "energy_delta_db": -0.428
+            },
+            {
+              "band": "12-16 kHz",
+              "snr_db": -2.637,
+              "lsd_db": 8.878,
+              "energy_delta_db": -0.749
+            },
+            {
+              "band": "16-20 kHz",
+              "snr_db": -2.34,
+              "lsd_db": 10.652,
+              "energy_delta_db": -1.415
+            },
+            {
+              "band": "20-24 kHz",
+              "snr_db": -3.968,
+              "lsd_db": 19.557,
+              "energy_delta_db": 1.74
+            }
+          ]
+        },
+        "perc": {
+          "mr_stft_sc": 0.24928,
+          "mr_stft_log_l1": 0.9542,
+          "log_mel_l1_db": 2.671,
+          "a_weighted_lsd_db": 9.983,
+          "bark_rms_all_db": 2.366,
+          "bark_rms_low_db": 2.134,
+          "bark_rms_hf_db": 3.341,
+          "onset_attack_corr": 0.9745,
+          "env_10ms_rms_db": 1.046,
+          "regions": {
+            "0-4 kHz (core)": {
+              "ref_iacc": 0.8551,
+              "cand_iacc": 0.9014,
+              "iacc_delta": 0.0463,
+              "side_mid_delta_db": -1.778,
+              "ref_flatness": 0.1332,
+              "cand_flatness": 0.1417,
+              "flatness_ratio": 1.064,
+              "flux_ratio": 1.029
+            },
+            "4-8 kHz (pres)": {
+              "ref_iacc": 0.5579,
+              "cand_iacc": 0.7726,
+              "iacc_delta": 0.2147,
+              "side_mid_delta_db": -3.424,
+              "ref_flatness": 0.4219,
+              "cand_flatness": 0.3701,
+              "flatness_ratio": 0.877,
+              "flux_ratio": 1.063
+            },
+            "8-16 kHz (air)": {
+              "ref_iacc": 0.8051,
+              "cand_iacc": 0.916,
+              "iacc_delta": 0.1109,
+              "side_mid_delta_db": -3.763,
+              "ref_flatness": 0.4272,
+              "cand_flatness": 0.3889,
+              "flatness_ratio": 0.91,
+              "flux_ratio": 1.064
+            },
+            "16-22 kHz (top)": {
+              "ref_iacc": 0.8424,
+              "cand_iacc": 0.95,
+              "iacc_delta": 0.1077,
+              "side_mid_delta_db": -5.149,
+              "ref_flatness": 0.1135,
+              "cand_flatness": 0.0303,
+              "flatness_ratio": 0.267,
+              "flux_ratio": 1.071
+            }
+          }
+        },
+        "forensics": {
+          "hop93_db": 14.3,
+          "hop187_db": 13.2,
+          "hop281_db": 14.1,
+          "e_mod4": [
+            1.06,
+            0.77,
+            1.08,
+            1.09
+          ],
+          "dphi_mod4": [
+            -3.0,
+            89.0,
+            -175.0,
+            -92.0
+          ],
+          "cycle512_max_min": 2.26
+        }
+      },
+      "v1_flow_best": {
+        "params": 3405488,
+        "fp16_mb": 6.82,
+        "inference_seconds": 41.19,
+        "rtfx": 4.68,
+        "obj": {
+          "snr_db": 7.728,
+          "sisdr_db": 7.067,
+          "seg_snr_mean_db": 7.739,
+          "lsd_db": 11.409,
+          "spectral_convergence": 0.24953,
+          "lufs": -14.041,
+          "lufs_delta": -0.226,
+          "peak_dbfs": -0.576,
+          "side_to_mid_delta_db": -2.674,
+          "best_lag_samples": 0,
+          "max_abs_error": 0.91193,
+          "bands": [
+            {
+              "band": "0-4 kHz",
+              "snr_db": 8.917,
+              "lsd_db": 7.303,
+              "energy_delta_db": -0.163
+            },
+            {
+              "band": "4-8 kHz",
+              "snr_db": -2.849,
+              "lsd_db": 8.542,
+              "energy_delta_db": -0.002
+            },
+            {
+              "band": "8-12 kHz",
+              "snr_db": -2.782,
+              "lsd_db": 8.568,
+              "energy_delta_db": -0.384
+            },
+            {
+              "band": "12-16 kHz",
+              "snr_db": -2.67,
+              "lsd_db": 8.771,
+              "energy_delta_db": -0.675
+            },
+            {
+              "band": "16-20 kHz",
+              "snr_db": -2.177,
+              "lsd_db": 11.079,
+              "energy_delta_db": -1.803
+            },
+            {
+              "band": "20-24 kHz",
+              "snr_db": -3.976,
+              "lsd_db": 19.527,
+              "energy_delta_db": 1.752
+            }
+          ]
+        },
+        "perc": {
+          "mr_stft_sc": 0.2412,
+          "mr_stft_log_l1": 0.9505,
+          "log_mel_l1_db": 2.631,
+          "a_weighted_lsd_db": 9.935,
+          "bark_rms_all_db": 2.272,
+          "bark_rms_low_db": 2.02,
+          "bark_rms_hf_db": 3.332,
+          "onset_attack_corr": 0.9745,
+          "env_10ms_rms_db": 1.045,
+          "regions": {
+            "0-4 kHz (core)": {
+              "ref_iacc": 0.8551,
+              "cand_iacc": 0.9197,
+              "iacc_delta": 0.0646,
+              "side_mid_delta_db": -2.713,
+              "ref_flatness": 0.1332,
+              "cand_flatness": 0.1215,
+              "flatness_ratio": 0.912,
+              "flux_ratio": 1.025
+            },
+            "4-8 kHz (pres)": {
+              "ref_iacc": 0.5579,
+              "cand_iacc": 0.7399,
+              "iacc_delta": 0.182,
+              "side_mid_delta_db": -2.771,
+              "ref_flatness": 0.4219,
+              "cand_flatness": 0.3738,
+              "flatness_ratio": 0.886,
+              "flux_ratio": 1.03
+            },
+            "8-16 kHz (air)": {
+              "ref_iacc": 0.8051,
+              "cand_iacc": 0.8403,
+              "iacc_delta": 0.0352,
+              "side_mid_delta_db": -0.907,
+              "ref_flatness": 0.4272,
+              "cand_flatness": 0.3826,
+              "flatness_ratio": 0.896,
+              "flux_ratio": 1.038
+            },
+            "16-22 kHz (top)": {
+              "ref_iacc": 0.8424,
+              "cand_iacc": 0.8914,
+              "iacc_delta": 0.049,
+              "side_mid_delta_db": -1.664,
+              "ref_flatness": 0.1135,
+              "cand_flatness": 0.0352,
+              "flatness_ratio": 0.311,
+              "flux_ratio": 1.037
+            }
+          }
+        },
+        "forensics": {
+          "hop93_db": 22.2,
+          "hop187_db": 21.4,
+          "hop281_db": 21.8,
+          "e_mod4": [
+            2.49,
+            0.78,
+            0.04,
+            0.69
+          ],
+          "dphi_mod4": [
+            0.0,
+            4.0,
+            -92.0,
+            -16.0
+          ],
+          "cycle512_max_min": 10.22
+        }
+      },
+      "v2_carrier_best": {
+        "params": 2782363,
+        "fp16_mb": 5.58,
+        "lufs": -13.998,
+        "inference_seconds": 10.59,
+        "rtfx": 18.22,
+        "obj": {
+          "snr_db": 7.613,
+          "sisdr_db": 6.943,
+          "seg_snr_mean_db": 7.589,
+          "lsd_db": 11.094,
+          "spectral_convergence": 0.25241,
+          "lufs": -13.998,
+          "lufs_delta": -0.184,
+          "peak_dbfs": -0.347,
+          "side_to_mid_delta_db": -1.979,
+          "best_lag_samples": 0,
+          "max_abs_error": 0.89588,
+          "bands": [
+            {
+              "band": "0-4 kHz",
+              "snr_db": 8.696,
+              "lsd_db": 7.344,
+              "energy_delta_db": -0.136
+            },
+            {
+              "band": "4-8 kHz",
+              "snr_db": -2.55,
+              "lsd_db": 8.658,
+              "energy_delta_db": -0.612
+            },
+            {
+              "band": "8-12 kHz",
+              "snr_db": -2.827,
+              "lsd_db": 8.648,
+              "energy_delta_db": -0.29
+            },
+            {
+              "band": "12-16 kHz",
+              "snr_db": -2.699,
+              "lsd_db": 8.791,
+              "energy_delta_db": -0.614
+            },
+            {
+              "band": "16-20 kHz",
+              "snr_db": -2.319,
+              "lsd_db": 9.665,
+              "energy_delta_db": -1.454
+            },
+            {
+              "band": "20-24 kHz",
+              "snr_db": -3.991,
+              "lsd_db": 19.075,
+              "energy_delta_db": 1.779
+            }
+          ]
+        },
+        "perc": {
+          "mr_stft_sc": 0.24372,
+          "mr_stft_log_l1": 0.9205,
+          "log_mel_l1_db": 2.573,
+          "a_weighted_lsd_db": 9.761,
+          "bark_rms_all_db": 2.32,
+          "bark_rms_low_db": 2.08,
+          "bark_rms_hf_db": 3.328,
+          "onset_attack_corr": 0.9745,
+          "env_10ms_rms_db": 1.04,
+          "regions": {
+            "0-4 kHz (core)": {
+              "ref_iacc": 0.8551,
+              "cand_iacc": 0.9037,
+              "iacc_delta": 0.0486,
+              "side_mid_delta_db": -1.888,
+              "ref_flatness": 0.1332,
+              "cand_flatness": 0.1189,
+              "flatness_ratio": 0.893,
+              "flux_ratio": 1.041
+            },
+            "4-8 kHz (pres)": {
+              "ref_iacc": 0.5579,
+              "cand_iacc": 0.8006,
+              "iacc_delta": 0.2427,
+              "side_mid_delta_db": -4.086,
+              "ref_flatness": 0.4219,
+              "cand_flatness": 0.3668,
+              "flatness_ratio": 0.87,
+              "flux_ratio": 1.13
+            },
+            "8-16 kHz (air)": {
+              "ref_iacc": 0.8051,
+              "cand_iacc": 0.9173,
+              "iacc_delta": 0.1122,
+              "side_mid_delta_db": -3.917,
+              "ref_flatness": 0.4272,
+              "cand_flatness": 0.3961,
+              "flatness_ratio": 0.927,
+              "flux_ratio": 1.051
+            },
+            "16-22 kHz (top)": {
+              "ref_iacc": 0.8424,
+              "cand_iacc": 0.9393,
+              "iacc_delta": 0.0969,
+              "side_mid_delta_db": -4.304,
+              "ref_flatness": 0.1135,
+              "cand_flatness": 0.0309,
+              "flatness_ratio": 0.272,
+              "flux_ratio": 1.088
+            }
+          }
+        },
+        "forensics": {
+          "hop93_db": 0.29,
+          "hop187_db": 0.17,
+          "hop281_db": -0.31,
+          "e_mod4": [
+            1.07,
+            1.02,
+            0.95,
+            0.95
+          ],
+          "dphi_mod4": [
+            -0.8,
+            89.3,
+            -179.7,
+            -90.4
+          ],
+          "cycle512_max_min": 1.1
+        }
+      }
+    },
+    "6kbps": {
+      "encodec_baseline": {
+        "obj": {
+          "snr_db": 6.4,
+          "sisdr_db": 5.432,
+          "seg_snr_mean_db": 6.244,
+          "lsd_db": 13.917,
+          "spectral_convergence": 0.29066,
+          "lufs": -14.335,
+          "lufs_delta": -0.521,
+          "peak_dbfs": 0.095,
+          "side_to_mid_delta_db": -5.101,
+          "best_lag_samples": 0,
+          "max_abs_error": 0.83076,
+          "bands": [
+            {
+              "band": "0-4 kHz",
+              "snr_db": 7.106,
+              "lsd_db": 7.933,
+              "energy_delta_db": -0.31
+            },
+            {
+              "band": "4-8 kHz",
+              "snr_db": -2.334,
+              "lsd_db": 8.703,
+              "energy_delta_db": -1.313
+            },
+            {
+              "band": "8-12 kHz",
+              "snr_db": -2.427,
+              "lsd_db": 8.771,
+              "energy_delta_db": -1.249
+            },
+            {
+              "band": "12-16 kHz",
+              "snr_db": -2.329,
+              "lsd_db": 9.04,
+              "energy_delta_db": -1.456
+            },
+            {
+              "band": "16-20 kHz",
+              "snr_db": -1.935,
+              "lsd_db": 21.902,
+              "energy_delta_db": -2.35
+            },
+            {
+              "band": "20-24 kHz",
+              "snr_db": -4.299,
+              "lsd_db": 19.608,
+              "energy_delta_db": 2.285
+            }
+          ]
+        },
+        "perc": {
+          "mr_stft_sc": 0.2807,
+          "mr_stft_log_l1": 1.1724,
+          "log_mel_l1_db": 3.464,
+          "a_weighted_lsd_db": 11.741,
+          "bark_rms_all_db": 2.761,
+          "bark_rms_low_db": 2.538,
+          "bark_rms_hf_db": 3.694,
+          "onset_attack_corr": 0.9581,
+          "env_10ms_rms_db": 1.049,
+          "regions": {
+            "0-4 kHz (core)": {
+              "ref_iacc": 0.8551,
+              "cand_iacc": 0.9504,
+              "iacc_delta": 0.0954,
+              "side_mid_delta_db": -4.878,
+              "ref_flatness": 0.1332,
+              "cand_flatness": 0.097,
+              "flatness_ratio": 0.728,
+              "flux_ratio": 1.031
+            },
+            "4-8 kHz (pres)": {
+              "ref_iacc": 0.5579,
+              "cand_iacc": 0.9973,
+              "iacc_delta": 0.4394,
+              "side_mid_delta_db": -23.214,
+              "ref_flatness": 0.4219,
+              "cand_flatness": 0.3388,
+              "flatness_ratio": 0.803,
+              "flux_ratio": 1.134
+            },
+            "8-16 kHz (air)": {
+              "ref_iacc": 0.8051,
+              "cand_iacc": 0.995,
+              "iacc_delta": 0.19,
+              "side_mid_delta_db": -16.317,
+              "ref_flatness": 0.4272,
+              "cand_flatness": 0.3407,
+              "flatness_ratio": 0.797,
+              "flux_ratio": 1.102
+            },
+            "16-22 kHz (top)": {
+              "ref_iacc": 0.8424,
+              "cand_iacc": 0.9861,
+              "iacc_delta": 0.1437,
+              "side_mid_delta_db": -10.764,
+              "ref_flatness": 0.1135,
+              "cand_flatness": 0.0251,
+              "flatness_ratio": 0.222,
+              "flux_ratio": 1.17
+            }
+          }
+        }
+      },
+      "v1_gan_best": {
+        "params": 3042232,
+        "fp16_mb": 6.09,
+        "inference_seconds": 18.11,
+        "rtfx": 10.65,
+        "obj": {
+          "snr_db": 6.149,
+          "sisdr_db": 5.154,
+          "seg_snr_mean_db": 5.996,
+          "lsd_db": 11.519,
+          "spectral_convergence": 0.29793,
+          "lufs": -14.16,
+          "lufs_delta": -0.345,
+          "peak_dbfs": 0.249,
+          "side_to_mid_delta_db": -3.327,
+          "best_lag_samples": 0,
+          "max_abs_error": 0.87412,
+          "bands": [
+            {
+              "band": "0-4 kHz",
+              "snr_db": 6.883,
+              "lsd_db": 8.04,
+              "energy_delta_db": -0.262
+            },
+            {
+              "band": "4-8 kHz",
+              "snr_db": -2.725,
+              "lsd_db": 8.734,
+              "energy_delta_db": -0.448
+            },
+            {
+              "band": "8-12 kHz",
+              "snr_db": -2.8,
+              "lsd_db": 8.788,
+              "energy_delta_db": -0.426
+            },
+            {
+              "band": "12-16 kHz",
+              "snr_db": -2.665,
+              "lsd_db": 8.959,
+              "energy_delta_db": -0.693
+            },
+            {
+              "band": "16-20 kHz",
+              "snr_db": -2.298,
+              "lsd_db": 10.835,
+              "energy_delta_db": -1.44
+            },
+            {
+              "band": "20-24 kHz",
+              "snr_db": -4.277,
+              "lsd_db": 19.494,
+              "energy_delta_db": 2.249
+            }
+          ]
+        },
+        "perc": {
+          "mr_stft_sc": 0.28823,
+          "mr_stft_log_l1": 0.9696,
+          "log_mel_l1_db": 3.017,
+          "a_weighted_lsd_db": 10.142,
+          "bark_rms_all_db": 2.757,
+          "bark_rms_low_db": 2.565,
+          "bark_rms_hf_db": 3.565,
+          "onset_attack_corr": 0.9582,
+          "env_10ms_rms_db": 1.051,
+          "regions": {
+            "0-4 kHz (core)": {
+              "ref_iacc": 0.8551,
+              "cand_iacc": 0.9295,
+              "iacc_delta": 0.0745,
+              "side_mid_delta_db": -3.303,
+              "ref_flatness": 0.1332,
+              "cand_flatness": 0.1286,
+              "flatness_ratio": 0.965,
+              "flux_ratio": 1.029
+            },
+            "4-8 kHz (pres)": {
+              "ref_iacc": 0.5579,
+              "cand_iacc": 0.8033,
+              "iacc_delta": 0.2454,
+              "side_mid_delta_db": -4.148,
+              "ref_flatness": 0.4219,
+              "cand_flatness": 0.3695,
+              "flatness_ratio": 0.876,
+              "flux_ratio": 1.063
+            },
+            "8-16 kHz (air)": {
+              "ref_iacc": 0.8051,
+              "cand_iacc": 0.9229,
+              "iacc_delta": 0.1178,
+              "side_mid_delta_db": -4.275,
+              "ref_flatness": 0.4272,
+              "cand_flatness": 0.3859,
+              "flatness_ratio": 0.903,
+              "flux_ratio": 1.065
+            },
+            "16-22 kHz (top)": {
+              "ref_iacc": 0.8424,
+              "cand_iacc": 0.9522,
+              "iacc_delta": 0.1098,
+              "side_mid_delta_db": -5.381,
+              "ref_flatness": 0.1135,
+              "cand_flatness": 0.0325,
+              "flatness_ratio": 0.287,
+              "flux_ratio": 1.065
+            }
+          }
+        }
+      },
+      "v1_flow_best": {
+        "params": 3405488,
+        "fp16_mb": 6.82,
+        "inference_seconds": 39.24,
+        "rtfx": 4.92,
+        "obj": {
+          "snr_db": 6.245,
+          "sisdr_db": 5.261,
+          "seg_snr_mean_db": 6.105,
+          "lsd_db": 11.557,
+          "spectral_convergence": 0.29377,
+          "lufs": -14.225,
+          "lufs_delta": -0.411,
+          "peak_dbfs": 0.29,
+          "side_to_mid_delta_db": -4.133,
+          "best_lag_samples": 0,
+          "max_abs_error": 0.87353,
+          "bands": [
+            {
+              "band": "0-4 kHz",
+              "snr_db": 7.016,
+              "lsd_db": 7.929,
+              "energy_delta_db": -0.291
+            },
+            {
+              "band": "4-8 kHz",
+              "snr_db": -2.832,
+              "lsd_db": 8.627,
+              "energy_delta_db": -0.228
+            },
+            {
+              "band": "8-12 kHz",
+              "snr_db": -2.783,
+              "lsd_db": 8.689,
+              "energy_delta_db": -0.458
+            },
+            {
+              "band": "12-16 kHz",
+              "snr_db": -2.657,
+              "lsd_db": 8.865,
+              "energy_delta_db": -0.709
+            },
+            {
+              "band": "16-20 kHz",
+              "snr_db": -2.157,
+              "lsd_db": 11.431,
+              "energy_delta_db": -1.778
+            },
+            {
+              "band": "20-24 kHz",
+              "snr_db": -4.284,
+              "lsd_db": 19.469,
+              "energy_delta_db": 2.261
+            }
+          ]
+        },
+        "perc": {
+          "mr_stft_sc": 0.28379,
+          "mr_stft_log_l1": 0.9701,
+          "log_mel_l1_db": 3.019,
+          "a_weighted_lsd_db": 10.134,
+          "bark_rms_all_db": 2.701,
+          "bark_rms_low_db": 2.503,
+          "bark_rms_hf_db": 3.534,
+          "onset_attack_corr": 0.9582,
+          "env_10ms_rms_db": 1.048,
+          "regions": {
+            "0-4 kHz (core)": {
+              "ref_iacc": 0.8551,
+              "cand_iacc": 0.9425,
+              "iacc_delta": 0.0874,
+              "side_mid_delta_db": -4.212,
+              "ref_flatness": 0.1332,
+              "cand_flatness": 0.1125,
+              "flatness_ratio": 0.845,
+              "flux_ratio": 1.027
+            },
+            "4-8 kHz (pres)": {
+              "ref_iacc": 0.5579,
+              "cand_iacc": 0.7887,
+              "iacc_delta": 0.2308,
+              "side_mid_delta_db": -3.802,
+              "ref_flatness": 0.4219,
+              "cand_flatness": 0.3721,
+              "flatness_ratio": 0.882,
+              "flux_ratio": 1.039
+            },
+            "8-16 kHz (air)": {
+              "ref_iacc": 0.8051,
+              "cand_iacc": 0.8678,
+              "iacc_delta": 0.0627,
+              "side_mid_delta_db": -1.824,
+              "ref_flatness": 0.4272,
+              "cand_flatness": 0.3791,
+              "flatness_ratio": 0.887,
+              "flux_ratio": 1.045
+            },
+            "16-22 kHz (top)": {
+              "ref_iacc": 0.8424,
+              "cand_iacc": 0.8944,
+              "iacc_delta": 0.052,
+              "side_mid_delta_db": -1.813,
+              "ref_flatness": 0.1135,
+              "cand_flatness": 0.038,
+              "flatness_ratio": 0.335,
+              "flux_ratio": 1.033
+            }
+          }
+        }
+      },
+      "v2_carrier_best": {
+        "params": 2782363,
+        "fp16_mb": 5.58,
+        "lufs": -14.178,
+        "inference_seconds": 10.04,
+        "rtfx": 19.21,
+        "obj": {
+          "snr_db": 6.168,
+          "sisdr_db": 5.175,
+          "seg_snr_mean_db": 6.007,
+          "lsd_db": 11.221,
+          "spectral_convergence": 0.29671,
+          "lufs": -14.178,
+          "lufs_delta": -0.363,
+          "peak_dbfs": 0.212,
+          "side_to_mid_delta_db": -3.23,
+          "best_lag_samples": 0,
+          "max_abs_error": 0.89288,
+          "bands": [
+            {
+              "band": "0-4 kHz",
+              "snr_db": 6.895,
+              "lsd_db": 7.979,
+              "energy_delta_db": -0.266
+            },
+            {
+              "band": "4-8 kHz",
+              "snr_db": -2.623,
+              "lsd_db": 8.753,
+              "energy_delta_db": -0.666
+            },
+            {
+              "band": "8-12 kHz",
+              "snr_db": -2.884,
+              "lsd_db": 8.77,
+              "energy_delta_db": -0.253
+            },
+            {
+              "band": "12-16 kHz",
+              "snr_db": -2.724,
+              "lsd_db": 8.878,
+              "energy_delta_db": -0.563
+            },
+            {
+              "band": "16-20 kHz",
+              "snr_db": -2.291,
+              "lsd_db": 9.84,
+              "energy_delta_db": -1.451
+            },
+            {
+              "band": "20-24 kHz",
+              "snr_db": -4.295,
+              "lsd_db": 19.035,
+              "energy_delta_db": 2.282
+            }
+          ]
+        },
+        "perc": {
+          "mr_stft_sc": 0.2863,
+          "mr_stft_log_l1": 0.9375,
+          "log_mel_l1_db": 2.942,
+          "a_weighted_lsd_db": 9.947,
+          "bark_rms_all_db": 2.75,
+          "bark_rms_low_db": 2.562,
+          "bark_rms_hf_db": 3.537,
+          "onset_attack_corr": 0.9581,
+          "env_10ms_rms_db": 1.043,
+          "regions": {
+            "0-4 kHz (core)": {
+              "ref_iacc": 0.8551,
+              "cand_iacc": 0.9276,
+              "iacc_delta": 0.0725,
+              "side_mid_delta_db": -3.178,
+              "ref_flatness": 0.1332,
+              "cand_flatness": 0.1108,
+              "flatness_ratio": 0.832,
+              "flux_ratio": 1.04
+            },
+            "4-8 kHz (pres)": {
+              "ref_iacc": 0.5579,
+              "cand_iacc": 0.8216,
+              "iacc_delta": 0.2637,
+              "side_mid_delta_db": -4.623,
+              "ref_flatness": 0.4219,
+              "cand_flatness": 0.367,
+              "flatness_ratio": 0.87,
+              "flux_ratio": 1.122
+            },
+            "8-16 kHz (air)": {
+              "ref_iacc": 0.8051,
+              "cand_iacc": 0.923,
+              "iacc_delta": 0.1179,
+              "side_mid_delta_db": -4.29,
+              "ref_flatness": 0.4272,
+              "cand_flatness": 0.3926,
+              "flatness_ratio": 0.919,
+              "flux_ratio": 1.052
+            },
+            "16-22 kHz (top)": {
+              "ref_iacc": 0.8424,
+              "cand_iacc": 0.9413,
+              "iacc_delta": 0.0989,
+              "side_mid_delta_db": -4.468,
+              "ref_flatness": 0.1135,
+              "cand_flatness": 0.0321,
+              "flatness_ratio": 0.283,
+              "flux_ratio": 1.092
+            }
+          }
+        },
+        "forensics": {
+          "hop93_db": 0.86,
+          "hop187_db": 0.04,
+          "hop281_db": 0.2,
+          "e_mod4": [
+            1.05,
+            0.99,
+            0.98,
+            0.98
+          ],
+          "dphi_mod4": [
+            -0.8,
+            89.6,
+            -180.0,
+            -90.8
+          ],
+          "cycle512_max_min": 1.067
+        }
+      }
+    }
+  }
+}
