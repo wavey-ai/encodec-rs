@@ -102,8 +102,25 @@ Keep the current EnCodec decode output as-is. Blindly hallucinating discarded
 distances on paper while trading EnCodec's warm, tight decode for clicking,
 phase smearing, or amplified quantization chatter.
 
+## Frame-aligned A/B UI
+
+`ui/index.html` provides a sample-locked 48 kHz Web Audio A/B deck (pure-JS
+16/24/32-bit WAV decoder, 0-sample-drift parallel voices, LUFS/RMS level
+matching, `O` Original toggle, Blind shuffle mode, 8s cue loop, real-time
+oscilloscope + meters, and a `Stereo / Side Only / HF > 8k / Mid / Mono`
+monitor matrix).
+
+Run it locally against generated experiment outputs or drop any 2+ aligned
+48 kHz WAVs directly onto the page:
+
+```bash
+node experiments/neural-postfilter/ab_player.mjs --port 4848
+```
+
 ## Files
 
+- `ui/index.html`: standalone frame-aligned 48 kHz Web Audio A/B listening UI.
+- `ab_player.mjs`: local HTTP server exposing `ui/index.html` and optional WAV outputs.
 - `model.py`: v1 `EcdcGanPostNet` and `EcdcFlowPostNet` complex-STFT models.
 - `losses.py`: multi-resolution Mid/Side STFT loss and 3-scale PatchGAN discriminator.
 - `carrier_net.py`: v2 `EcdcCarrierNet` time-domain carrier-masking model.
@@ -111,5 +128,4 @@ phase smearing, or amplified quantization chatter.
 - `build_dataset.py`: generates exact `encodec-rs` WASM 12k/6k round-trip training pairs.
 - `train_shootout.py`, `train_v2.py`, `train_carrier.py`: training scripts.
 - `eval_shootout.py`, `eval_carrier.py`: full-track holdout evaluation scripts.
-- `ab_player.mjs`: sample-aligned 48 kHz Web Audio A/B listening deck.
 - `results.json`: compact machine-readable metrics record (no audio or weights).
